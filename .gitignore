@@ -1,0 +1,64 @@
+# Build outputs & packaging artifacts
+core/target/
+desktop/build/
+desktop/windows/flutter/ephemeral/
+android/build/
+android/app/build/
+android/.gradle/
+android/.kotlin/
+dist/
+target/
+build/
+release/
+.gradle/
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+*.apk
+*.aab
+*.exe
+*.dll
+*.lib
+*.zip
+*.msi
+*.7z
+*.tar.gz
+
+# Third-party binaries: track small manifests/licenses, exclude large executables & DLLs
+third_party/mediamtx/mediamtx.exe
+third_party/adb/*.exe
+third_party/adb/*.dll
+third_party/softcam/*.dll
+third_party/softcam/*.lib
+avcodec-*.dll
+avdevice-*.dll
+avfilter-*.dll
+avformat-*.dll
+avutil-*.dll
+swresample-*.dll
+swscale-*.dll
+
+# Verification, debug & scratch outputs
+ui-verify/
+ui-preview/
+fail-logs/
+*.log
+
+# Secrets, signing keys & local environment
+*.jks
+*.keystore
+keystore.properties
+App Key/
+local.properties
+.env
+.env.*
+
+# IDE & OS caches
+.idea/
+.vs/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+vcpkg_installed/
+node_modules/

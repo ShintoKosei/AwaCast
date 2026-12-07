@@ -1,0 +1,3512 @@
+package nl.awa.cast.viewModel
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.graphics.SurfaceTexture
+import android.graphics.YuvImage
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.CamcorderProfile
+import android.media.MediaRecorder
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.util.Range
+import android.util.Size
+import android.view.MotionEvent
+import android.view.Surface
+import android.view.View
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.AspectRatio
+import androidx.camera.core.CameraInfo
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableStateOf
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.pedro.encoder.input.video.Camera2ApiManager
+import com.pedro.encoder.input.video.CameraHelper
+import com.pedro.library.base.Camera2Base
+import com.pedro.library.view.GlStreamInterface
+import nl.awa.cast.audio.AudioFocusController
+import nl.awa.cast.server.AwaDiscovery
+import nl.awa.cast.server.VideoStreamServer
+import nl.awa.cast.service.ScreenCaptureService
+import nl.awa.cast.service.StreamForegroundService
+import nl.awa.cast.stream.AudioBitDepth
+import nl.awa.cast.stream.AudioChannel
+import nl.awa.cast.stream.AudioCodec
+import nl.awa.cast.stream.AudioSampleRate
+import nl.awa.cast.stream.AvSyncClock
+import nl.awa.cast.stream.HardwareCodecCapabilities
+import nl.awa.cast.stream.HardwareCodecDetector
+import nl.awa.cast.stream.RootEncoderConfigMapper
+import nl.awa.cast.stream.RootEncoderScreenEngine
+import nl.awa.cast.stream.RootEncoderStreamEngine
+import nl.awa.cast.stream.RtspMode
+import nl.awa.cast.stream.RtspTransport
+import nl.awa.cast.stream.ScreenAudioSource
+import nl.awa.cast.stream.ScreenCanvasResolution
+import nl.awa.cast.stream.ScreenHardwareCapabilities
+import nl.awa.cast.stream.ScreenOrientationMode
+import nl.awa.cast.stream.ScreenResolutionOption
+import nl.awa.cast.stream.SrtMode
+import nl.awa.cast.stream.StandaloneRtspAudioEngine
+import nl.awa.cast.stream.StreamConfig
+import nl.awa.cast.stream.StreamConfigStore
+import nl.awa.cast.stream.StreamConfigValidator
+import nl.awa.cast.stream.StreamEngineListener
+import nl.awa.cast.stream.StreamEngineState
+import nl.awa.cast.stream.StreamProtocol
+import nl.awa.cast.stream.StreamSource
+import nl.awa.cast.stream.StreamStartRequest
+import nl.awa.cast.stream.StreamStats
+import nl.awa.cast.stream.StreamVideoParams
+import nl.awa.cast.stream.VideoCodec
+import nl.awa.cast.stream.WebRtcWhipStreamEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.SocketException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+
+private const val RTSP_CAMERA_RESTART_DELAY_MS = 1_000L
+private const val RTSP_NO_VIEWER_TIMEOUT_MS = 8_000L
+private const val RTSP_LAST_VIEWER_GRACE_MS = 2_000L
+
+class CameraViewModel : ViewModel() {
+
+    enum class StreamMode(val label: String) {
+        MJPEG("MJPEG"),
+        H264_RTSP("H.264 (RTSP)")
+    }
+
+    enum class PreviewAspectRatio(val storageValue: String, val ratio: Float?) {
+        RATIO_1_1("1_1", 1f),
+        RATIO_4_3("4_3", 4f / 3f),
+        RATIO_16_9("16_9", 16f / 9f),
+        WIDE("wide", 21f / 9f),
+        FULL("full", null);
+
+        companion object {
+            fun fromStorage(value: String?): PreviewAspectRatio =
+                entries.firstOrNull { it.storageValue == value } ?: FULL
+        }
+    }
+
+    /** A stream size. The available ones are read from the camera (see queryResolutions). */
+    data class StreamResolution(val size: Size) {
+        val key: String get() = "${size.width}x${size.height}"
+
+        val label: String
+            get() = when (size.width to size.height) {
+                640 to 480 -> "$key (480p)"
+                1280 to 720 -> "$key (720p)"
+                1920 to 1080 -> "$key (1080p)"
+                3840 to 2160 -> "$key (4K)"
+                else -> key
+            }
+
+        /** CameraX only understands 4:3 and 16:9, so use whichever is closer. */
+        val aspectRatio: Int
+            get() {
+                val r = size.width.toFloat() / size.height
+                return if (abs(r - 4f / 3f) <= abs(r - 16f / 9f)) AspectRatio.RATIO_4_3 else AspectRatio.RATIO_16_9
+            }
+
+        companion object {
+            val P720 = StreamResolution(Size(1280, 720))
+            val P1080 = StreamResolution(Size(1920, 1080))
+            // Used only until the camera has been queried, or if the query fails
+            val FALLBACK = listOf(StreamResolution(Size(640, 480)), P720, P1080)
+        }
+    }
+
+    enum class FocusMode { AUTO, MANUAL }
+
+    data class CameraSettings(
+        val resolution: StreamResolution = StreamResolution.P720,
+        // CHANGED: resolutions the bound camera can actually deliver in MJPEG (CameraX) mode.
+        // Defaults to everything until the first bindCamera() computes the real list.
+        val supportedResolutions: List<StreamResolution> = StreamResolution.FALLBACK,
+        // Size of the frames the camera is really delivering (null until the first frame arrives)
+        val activeSize: Size? = null,
+        // Correction for cameras whose 1080p output is stretched. 1.0 = off.
+        // >1: image looks too wide (zoom vertically). <1: image looks too narrow (zoom horizontally).
+        // Only applied while 1080p is selected.
+        val stretchFix: Float = 1f,
+        val lensFacing: Int = CameraSelector.LENS_FACING_BACK,
+        val focusMode: FocusMode = FocusMode.AUTO,
+        val focusDistance: Float = 0f, // 0.0 = infinity, 1.0 = closest
+        val exposureIndex: Int = 0,
+        val exposureRange: IntRange = 0..0,
+        val jpegQuality: Int = 80,
+        // Capture frame rate cap in fps; 0 = let the camera run at its default rate.
+        val targetFps: Int = 0,
+        val hasFlashUnit: Boolean = false,
+        val isFlashEnabled: Boolean = false,
+        val zoom: Float = 1.0f,
+        val zoomMin: Float = 1.0f,
+        val zoomMax: Float = 1.0f,
+        val zoomStops: List<Float> = listOf(1.0f),
+    )
+
+    @Volatile
+    var currentFrame: ByteArray? = null
+        private set
+
+    // Diagnostics: how many frames the camera/analyzer produces (only touched on the analyzer thread)
+    @Volatile private var lastReportedSize: Size? = null
+    private var analyzerFrames = 0
+    private var analyzerBusyNs = 0L
+    private var analyzerWindowStart = System.nanoTime()
+    // Frame-rate limiter state (touched only on the analyzer thread).
+    // Deadlines accumulate instead of being recomputed from the last accepted
+    // frame: with the naive "last + interval" test, a source running at exactly
+    // the cap has every other frame rejected by a few hundred microseconds of
+    // jitter, so "60 fps" quietly produced ~43.
+    private var nextFrameDeadlineNs = 0L
+    private var limiterCap = -1
+    // Set once the camera rejects an AE target range, so we stop asking for it.
+    private var fpsRangeUnsupported = false
+    @Volatile private var measuredMjpegFps: Float? = null
+    // Frames per second arriving from the camera, counted before the frame-rate
+    // limiter. Separates "the sensor only delivers 50" from "we only encode 50".
+    private var sourceFrames = 0
+    @Volatile private var measuredSourceFps: Float? = null
+    // Rate RootEncoder actually encodes at. The configured value is a request;
+    // this is the measurement, and only it can explain a shortfall.
+    @Volatile private var rtspMeasuredFps: Float? = null
+    // AE target range that ended up on the RTSP capture request, e.g. "[60, 60]".
+    @Volatile private var rtspAppliedFpsRange: String? = null
+    // Ranges the sensor advertises at the streaming size, for diagnostics.
+    @Volatile private var rtspSupportedFpsRanges: String? = null
+    // Camera2Base keeps its Camera2ApiManager private and exposes no getter, so
+    // the field is resolved once by reflection and reused.
+    private var cameraManagerField: java.lang.reflect.Field? = null
+    private var cameraManagerFieldLookedUp = false
+    // Reused across frames. Allocating a fresh stream per frame meant ~1 MB of
+    // array copying plus a steady stream of garbage at 40+ fps.
+    private var jpegStream: ByteArrayOutputStream? = null
+    // Size of the last encoded frame; the desktop shows it as KB/frame.
+    @Volatile private var lastJpegBytes = 0
+    // Average cost of one analysed frame (conversion + JPEG encode).
+    @Volatile private var measuredEncodeMs: Float? = null
+    // Scratch rows for the NV21 conversion, grown on demand (analyzer thread only).
+    private var uvScratchU = ByteArray(0)
+    private var uvScratchV = ByteArray(0)
+    // The NV21 frame itself, reused between frames (analyzer thread only).
+    //
+    // Nothing downstream keeps the NV21 buffer: encodeJpeg() hands it to
+    // YuvImage.compressToJpeg() or to the MediaCodec input buffer, both of which
+    // read it synchronously, and what gets published (currentFrame /
+    // VideoStreamServer.latestFrame) is the JPEG, a separate array. So the
+    // conversion can write into one buffer forever instead of allocating
+    // 1.4 MB at 720p / 3.1 MB at 1080p on every single frame - at 30 fps that
+    // was 42-93 MB/s of pure garbage for the collector to keep up with.
+    private var nv21Scratch = ByteArray(0)
+    private var correctedScratch = ByteArray(0)
+    // Same idea for the stretch-correction path's per-frame helpers.
+    private var correctedRowBuf = ByteArray(0)
+    private var correctedSrcX = IntArray(0)
+    private var correctedSrcUx = IntArray(0)
+    // MediaCodec JPEG encoder; null while unused or when the device has none.
+    // Only touched on the analyzer thread, except for release().
+    private var hardwareJpeg: HardwareJpegEncoder? = null
+    private var hardwareJpegUnsupported = false
+    // Which encoder produced the current frames, for the status panel.
+    @Volatile private var usingHardwareJpeg = false
+    private var cpuSampleTotal: Long? = null
+    private var cpuSampleBusy: Long? = null
+
+    private var mjpegCamera: androidx.camera.core.Camera? = null
+    private val standaloneAudioEngine = StandaloneRtspAudioEngine()
+    private var streamEngine: RootEncoderStreamEngine? = null
+    private var screenEngine: RootEncoderScreenEngine? = null
+    private var whipEngine: WebRtcWhipStreamEngine? = null
+    private val rtspCamera: Camera2Base? get() = streamEngine?.getCamera2Base()
+    private val _streamEngineState = mutableStateOf(StreamEngineState.IDLE)
+    val streamEngineState: State<StreamEngineState> = _streamEngineState
+    private val _streamStats = mutableStateOf(StreamStats())
+    val streamStats: State<StreamStats> = _streamStats
+    private val _lastStreamError = mutableStateOf<String?>(null)
+    val lastStreamError: State<String?> = _lastStreamError
+    private val _activeScreenSize = mutableStateOf<Size?>(null)
+    val activeScreenSize: State<Size?> = _activeScreenSize
+    private var rtspStartRunnable: Runnable? = null
+    private var rtspIdleStopRunnable: Runnable? = null
+    private var rtspStoppedAtMs = 0L
+    private var rtspWakeServerSocket: ServerSocket? = null
+    private var rtspWakeThread: Thread? = null
+    private var rtspWakeRetryRunnable: Runnable? = null
+    private var rtspWakeRequested = false
+    private var appContext: Context? = null
+    private var lifecycleOwner: LifecycleOwner? = null
+    private var previewView: PreviewView? = null
+    private val backgroundLifecycleOwner = object : LifecycleOwner {
+        private val registry = LifecycleRegistry(this).apply {
+            currentState = Lifecycle.State.CREATED
+        }
+        override val lifecycle: Lifecycle get() = registry
+        fun setActive(active: Boolean) {
+            registry.currentState = if (active) Lifecycle.State.RESUMED else Lifecycle.State.CREATED
+        }
+    }
+    @Volatile private var isAppForeground = true
+
+    private val _isPreviewActive = mutableStateOf(false)
+    val isPreviewActive: State<Boolean> = _isPreviewActive
+
+    private val _isCameraActive = mutableStateOf(false)
+    val isCameraActive: State<Boolean> = _isCameraActive
+
+    private val _liveFps = mutableStateOf(0)
+    val liveFps: State<Int> = _liveFps
+
+    private val _previewSurfaceEpoch = mutableStateOf(0)
+    val previewSurfaceEpoch: State<Int> = _previewSurfaceEpoch
+
+    private val _previewAspectRatio = mutableStateOf(PreviewAspectRatio.FULL)
+    val previewAspectRatio: State<PreviewAspectRatio> = _previewAspectRatio
+
+    // 0 = auto (resolution/low-latency based); otherwise explicit kbps (e.g., 6000 = 6 Mbps)
+    private val _rtspBitrateKbps = mutableStateOf(0)
+    val rtspBitrateKbps: State<Int> = _rtspBitrateKbps
+
+    private val _activeClientCount = mutableStateOf(0)
+    val activeClientCount: State<Int> = _activeClientCount
+
+    private val _isServerRunning = mutableStateOf(true)
+    val isServerRunning: State<Boolean> = _isServerRunning
+
+    private val _showLocalPreview = mutableStateOf(false)
+    val showLocalPreview: State<Boolean> = _showLocalPreview
+    private var localPreviewPinned = false
+    private var hidePreviewRunnable: Runnable? = null
+    private val previewPeekDurationMs = 50000L
+
+    private val _streamMode = mutableStateOf(StreamMode.H264_RTSP)
+    val streamMode: State<StreamMode> = _streamMode
+
+    private val _streamConfig = mutableStateOf(StreamConfig())
+    val streamConfig: State<StreamConfig> = _streamConfig
+
+    private val _hardwareCodecCapabilities = mutableStateOf(HardwareCodecCapabilities())
+    val hardwareCodecCapabilities: State<HardwareCodecCapabilities> = _hardwareCodecCapabilities
+
+    private val _screenHardwareCapabilities = mutableStateOf(
+        ScreenHardwareCapabilities(
+            nativeLongEdge = 1920,
+            nativeShortEdge = 1080,
+            maxDisplayRefreshHz = 60,
+            supportedResolutions = ScreenResolutionOption.FALLBACK,
+            supportedFpsOptions = listOf(0, 60, 30, 15),
+        )
+    )
+    val screenHardwareCapabilities: State<ScreenHardwareCapabilities> = _screenHardwareCapabilities
+
+    fun isStreamConfigLocked(): Boolean =
+        _isServerRunning.value || _isCameraActive.value || _isPreviewActive.value ||
+            _activeClientCount.value > 0 || screenEngine != null || whipEngine != null
+
+    private val _wirelessDiscoveryEnabled = mutableStateOf(true)
+    val wirelessDiscoveryEnabled: State<Boolean> = _wirelessDiscoveryEnabled
+    private val _statisticsEnabled = mutableStateOf(true)
+    val statisticsEnabled: State<Boolean> = _statisticsEnabled
+    private val _lowLatencyMode = mutableStateOf(true)
+    val lowLatencyMode: State<Boolean> = _lowLatencyMode
+    private val _backgroundStreamingEnabled = mutableStateOf(true)
+    val backgroundStreamingEnabled: State<Boolean> = _backgroundStreamingEnabled
+
+    private val _audioEnabled = mutableStateOf(false)
+    val audioEnabled: State<Boolean> = _audioEnabled
+    private val _audioMuted = mutableStateOf(false)
+    val audioMuted: State<Boolean> = _audioMuted
+    private val _supportedAudioSampleRates = mutableStateOf(listOf(48_000, 44_100))
+    val supportedAudioSampleRates: State<List<Int>> = _supportedAudioSampleRates
+    private val _audioSampleRate = mutableStateOf(48_000)
+    val audioSampleRate: State<Int> = _audioSampleRate
+    private val _hasAudioPermission = mutableStateOf(false)
+    val hasAudioPermission: State<Boolean> = _hasAudioPermission
+    private val _audioInterrupted = mutableStateOf(false)
+    val audioInterrupted: State<Boolean> = _audioInterrupted
+    private var audioFocusController: AudioFocusController? = null
+    private var rtspAudioPrepared = false
+    private var initialized = false
+
+    // Galaxy J6 (SM-J600*) delivers 1080p squeezed from the 4:3 sensor, so start with 16:9 / 4:3.
+    // Adjustable at runtime from the settings panel.
+    private fun defaultStretchFix(): Float =
+        if (Build.MODEL.startsWith("SM-J600")) 4f / 3f else 1f
+
+    private val _settings = mutableStateOf(CameraSettings(stretchFix = defaultStretchFix()))
+    val settings: State<CameraSettings> = _settings
+
+    private val jpegViewerCount = AtomicInteger(0)
+    @Volatile private var hasActiveClient = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var cameraExecutor: ExecutorService? = null
+    private var mjpegBindGeneration = 0
+
+    private var rtspPreviewView: View? = null
+    private var rtspPreviewSurface: Surface? = null
+    private var rtspPreviewWidth = 0
+    private var rtspPreviewHeight = 0
+    private val rtspPort: Int get() = _streamConfig.value.rtspPort
+    private val rtspAudioBitrate: Int get() = _streamConfig.value.audioBitrateBps
+
+    /** Resolutions offered for the current camera and stream mode (kept up to date by refreshResolutions). */
+    private fun resolutionsForCurrentMode(): List<StreamResolution> = _settings.value.supportedResolutions
+
+    private fun isUsableSize(s: Size): Boolean {
+        if (s.width < 640 || s.width > 3840 || s.height <= 0) return false
+        val r = s.width.toFloat() / s.height
+        return abs(r - 4f / 3f) < 0.02f || abs(r - 16f / 9f) < 0.02f
+    }
+
+    /**
+     * Reads the sizes this camera can output, smallest first. Only 4:3 and 16:9 sizes that are at
+     * least 640 wide are kept, because those are the shapes CameraX can be asked for.
+     * Preview and video-recording sizes are always included, so sizes that are only offered for
+     * video (for example 1080p on older phones) still show up.
+     */
+    private fun queryResolutions(lensFacing: Int, forRtsp: Boolean): List<StreamResolution> {
+        val ctx = appContext ?: return StreamResolution.FALLBACK
+        return try {
+            val manager = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val wanted = if (lensFacing == CameraSelector.LENS_FACING_BACK)
+                CameraMetadata.LENS_FACING_BACK else CameraMetadata.LENS_FACING_FRONT
+            val id = manager.cameraIdList.firstOrNull {
+                manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == wanted
+            } ?: return StreamResolution.FALLBACK
+            val map = manager.getCameraCharacteristics(id)
+                .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?: return StreamResolution.FALLBACK
+
+            val preview = map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+            val video = map.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
+            val yuv = map.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
+            val hwLevel = manager.getCameraCharacteristics(id)
+                .get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+            Log.d(
+                "AWA",
+                "Camera2 sizes id=$id hwLevel=$hwLevel (0=LIMITED 1=FULL 2=LEGACY 3=LEVEL_3)\n" +
+                        "  preview=${preview.joinToString()}\n  video=${video.joinToString()}\n  yuv=${yuv.joinToString()}"
+            )
+
+            // The camera lists sizes it cannot stream (for example 4128x3096 on a LIMITED camera).
+            // The largest size it can stream alongside a preview is its biggest camcorder profile
+            // (CameraX's "RECORD" size), so use that as the upper limit.
+            val recordMax: Size? = try {
+                val camId = id.toInt()
+                if (CamcorderProfile.hasProfile(camId, CamcorderProfile.QUALITY_HIGH)) {
+                    CamcorderProfile.get(camId, CamcorderProfile.QUALITY_HIGH)
+                        ?.let { Size(it.videoFrameWidth, it.videoFrameHeight) }
+                } else null
+            } catch (e: Exception) {
+                null
+            }
+            val maxArea = recordMax?.let { it.width * it.height } ?: Int.MAX_VALUE
+            Log.d("AWA", "Largest streamable size (camcorder profile): $recordMax")
+
+            val raw = HashSet<Size>()
+            raw.addAll(preview)
+            raw.addAll(video)
+            if (!forRtsp) raw.addAll(yuv)
+
+            val list = raw.filter { isUsableSize(it) && it.width * it.height <= maxArea }
+                .map { StreamResolution(it) }
+                .sortedBy { it.size.width * it.size.height }
+            Log.d(
+                "AWA",
+                "Resolutions (${if (lensFacing == CameraSelector.LENS_FACING_BACK) "back" else "front"}, " +
+                        "${if (forRtsp) "RTSP" else "MJPEG"}): ${list.joinToString { it.key }}"
+            )
+            list.ifEmpty { StreamResolution.FALLBACK }
+        } catch (e: Exception) {
+            Log.e("AWA", "Could not read camera resolutions", e)
+            StreamResolution.FALLBACK
+        }
+    }
+
+    /** Re-reads the resolution list for the current camera and mode, and keeps the selection valid. */
+    private fun refreshResolutions(preferredKey: String? = null) {
+        val list = queryResolutions(
+            _settings.value.lensFacing,
+            _streamMode.value == StreamMode.H264_RTSP
+        )
+        val preferred = preferredKey?.let { key -> list.firstOrNull { it.key == key } }
+        val current = _settings.value.resolution
+        // Don't change the size under a running RTSP stream
+        val chosen = when {
+            preferred != null && rtspCamera == null -> preferred
+            current in list || rtspCamera != null -> current
+            else -> {
+                val area = current.size.width * current.size.height
+                list.minByOrNull { abs(it.size.width * it.size.height - area) } ?: current
+            }
+        }
+        _settings.value = _settings.value.copy(supportedResolutions = list, resolution = chosen)
+    }
+
+    private fun querySupportedAudioSampleRates(context: Context): List<Int> {
+        val candidates = listOf(96_000, 48_000, 44_100, 24_000, 16_000)
+        val supported = candidates.filter { rate ->
+            runCatching {
+                AudioRecord.getMinBufferSize(
+                    rate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ) > 0
+            }.getOrDefault(false)
+        }.toMutableList()
+        val nativeRate = runCatching {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            am?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()
+        }.getOrNull()
+        if (nativeRate != null && nativeRate in candidates && nativeRate !in supported) {
+            supported.add(0, nativeRate)
+        }
+        return supported.distinct().sortedDescending().ifEmpty { listOf(48_000, 44_100) }
+    }
+
+    private fun refreshHardwareZoomCapabilities(lensFacing: Int = _settings.value.lensFacing) {
+        val ctx = appContext ?: return
+        runCatching {
+            val manager = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val wanted = if (lensFacing == CameraSelector.LENS_FACING_BACK)
+                CameraMetadata.LENS_FACING_BACK else CameraMetadata.LENS_FACING_FRONT
+            val id = manager.cameraIdList.firstOrNull {
+                manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == wanted
+            } ?: return
+            val chars = manager.getCameraCharacteristics(id)
+            val zoomRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            } else null
+            val minZoom = (zoomRange?.lower ?: 1.0f).coerceIn(0.4f, 1.0f)
+            val maxDigital = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f
+            val maxZoom = maxOf(zoomRange?.upper ?: maxDigital, 1.0f)
+            val flashAvailable = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) ?: false
+
+            val stops = mutableListOf<Float>()
+            if (minZoom <= 0.72f) {
+                val wideStop = ((minZoom * 10f).toInt() / 10f).coerceIn(0.5f, 0.7f)
+                stops.add(wideStop)
+            }
+            stops.add(1.0f)
+
+            // Inspect physical multi-camera focal lengths on API 28+ to discover real optical telephoto stops
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && lensFacing == CameraSelector.LENS_FACING_BACK) {
+                val mainFocal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+                if (mainFocal != null && mainFocal > 0f) {
+                    val physicalIds = chars.physicalCameraIds
+                    val ratios = physicalIds.mapNotNull { pid ->
+                        runCatching {
+                            val pFocal = manager.getCameraCharacteristics(pid)
+                                .get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+                            if (pFocal != null && pFocal > mainFocal * 1.45f) {
+                                val r = pFocal / mainFocal
+                                // Snap close optical ratios to clean camera labels (2x, 3x, 5x, etc.)
+                                val rounded = kotlin.math.round(r * 2f) / 2f
+                                rounded.takeIf { it in 1.5f..maxZoom }
+                            } else null
+                        }.getOrNull()
+                    }.distinct().sorted()
+                    ratios.forEach { r ->
+                        if (stops.none { abs(it - r) < 0.35f }) stops.add(r)
+                    }
+                }
+            }
+            if (maxZoom >= 2.0f && stops.none { abs(it - 2.0f) < 0.35f }) stops.add(2.0f)
+            if (maxZoom >= 5.0f && stops.size < 4 && stops.none { it >= 3.0f }) stops.add(5.0f)
+            val orderedStops = stops.distinct().sorted().take(5)
+            val currentZoom = _settings.value.zoom.coerceIn(minZoom, maxZoom)
+            _settings.value = _settings.value.copy(
+                hasFlashUnit = flashAvailable,
+                zoomMin = minZoom,
+                zoomMax = maxZoom,
+                zoom = currentZoom,
+                zoomStops = orderedStops
+            )
+            Log.d("AWA", "Camera2 zoom capabilities facing=$lensFacing range=$minZoom..$maxZoom stops=$orderedStops")
+        }.onFailure { Log.w("AWA", "Failed reading hardware zoom capabilities", it) }
+    }
+
+    fun initialize(context: Context) {
+        appContext = context.applicationContext
+        if (initialized) return
+        initialized = true
+
+        // Detect hardware video encoders (H.264 / H.265 / AV1) before restoring stream config
+        val hwCaps = HardwareCodecDetector.detect()
+        _hardwareCodecCapabilities.value = hwCaps
+
+        // Restore persisted user preferences BEFORE querying resolutions or starting services
+        val preferences = context.applicationContext.getSharedPreferences("awacast_settings", Context.MODE_PRIVATE)
+        val supportedRates = querySupportedAudioSampleRates(context.applicationContext)
+        _supportedAudioSampleRates.value = supportedRates
+
+        val micGranted = hasRecordAudioPermission()
+        _hasAudioPermission.value = micGranted
+
+        val rawConfig = StreamConfigStore.load(preferences)
+        val sanitizedConfig = StreamConfigValidator.sanitize(
+            config = rawConfig.copy(audioEnabled = rawConfig.audioEnabled && micGranted),
+            caps = hwCaps,
+            apiLevel = Build.VERSION.SDK_INT,
+            hardwareSupportedHz = supportedRates.toSet()
+        )
+        _streamConfig.value = sanitizedConfig
+        if (sanitizedConfig != rawConfig) {
+            StreamConfigStore.save(preferences, sanitizedConfig)
+        }
+
+        _streamMode.value = if (sanitizedConfig.protocol == StreamProtocol.HTTP_MJPEG) {
+            StreamMode.MJPEG
+        } else {
+            StreamMode.H264_RTSP
+        }
+        _wirelessDiscoveryEnabled.value = preferences.getBoolean("wireless_discovery_enabled", true)
+        _statisticsEnabled.value = preferences.getBoolean("statistics_enabled", true)
+        _lowLatencyMode.value = preferences.getBoolean("low_latency_mode", true)
+        _backgroundStreamingEnabled.value = preferences.getBoolean("background_streaming_enabled", true)
+        val savedLens = preferences.getInt("lens_facing", CameraSelector.LENS_FACING_BACK)
+        val savedFps = preferences.getInt("target_fps", 0).coerceIn(0, 120)
+        val savedQuality = sanitizedConfig.jpegQuality
+        val savedResKey = preferences.getString("resolution_key", null)
+        _previewAspectRatio.value = PreviewAspectRatio.fromStorage(preferences.getString("preview_aspect_ratio", PreviewAspectRatio.FULL.storageValue))
+        _rtspBitrateKbps.value = preferences.getInt("rtsp_bitrate_kbps", 0).coerceIn(0, 100_000)
+        _settings.value = _settings.value.copy(
+            lensFacing = savedLens,
+            targetFps = savedFps,
+            jpegQuality = savedQuality,
+        )
+
+        _audioSampleRate.value = sanitizedConfig.audioSampleRate.hz
+        _audioEnabled.value = sanitizedConfig.audioEnabled
+        _audioMuted.value = preferences.getBoolean("audio_muted", false)
+
+        refreshResolutions(preferredKey = savedResKey)
+        refreshScreenCapabilities()
+        refreshHardwareZoomCapabilities(savedLens)
+
+        // 1. Viewer Connection Callbacks
+        VideoStreamServer.onUserConnected = {
+            val count = jpegViewerCount.incrementAndGet()
+            mainHandler.post { _activeClientCount.value = count }
+        }
+
+        VideoStreamServer.onUserDisconnected = {
+            val count = jpegViewerCount.updateAndGet { (it - 1).coerceAtLeast(0) }
+            mainHandler.post { _activeClientCount.value = count }
+        }
+
+        VideoStreamServer.onClientActivityChanged = { active ->
+            mainHandler.post {
+                // Activity events can be queued while Camera2 is stopping. Read
+                // the current lease map when handling the event so an old
+                // inactive notification cannot tear down a newly reacquired feed.
+                val shouldBeActive = VideoStreamServer.hasActiveActivityClients
+                if (active != shouldBeActive) {
+                    Log.d("AWA", "Activity callback stale (event=$active current=$shouldBeActive)")
+                }
+                if (shouldBeActive) {
+                    val wasActive = hasActiveClient
+                    hasActiveClient = true
+                    if (!_isServerRunning.value) return@post
+                    if (_streamMode.value == StreamMode.H264_RTSP) {
+                        startRtspWakeListener()
+                        if (localPreviewPinned && rtspCamera == null) scheduleRtspCameraStart()
+                    } else if (!wasActive || mjpegCamera == null) {
+                        startActiveStream()
+                    }
+                } else {
+                    if (!hasActiveClient) return@post
+                    hasActiveClient = false
+                    if (!_isServerRunning.value) return@post
+                    if (_streamMode.value == StreamMode.H264_RTSP && !_streamConfig.value.isPushMode) {
+                        val viewerCount = streamEngine?.getActiveRtspClientCount() ?: 0
+                        if (viewerCount == 0 && !localPreviewPinned) {
+                            stopRtspCamera()
+                            startRtspWakeListener()
+                        }
+                    } else if (_streamMode.value == StreamMode.MJPEG) {
+                        stopActiveStream()
+                    }
+                }
+            }
+        }
+
+        // 2. Features Provider
+        VideoStreamServer.featuresProvider = {
+            val s = _settings.value
+            val currentMode = _streamMode.value
+            val maxZoom = getMaxZoom()
+            val minZoom = getMinZoom()
+            VideoStreamServer.FeaturesResponse(
+                // CHANGED: only advertise resolutions the camera can really deliver
+                resolutions = resolutionsForCurrentMode().map { it.key },
+                manual_focus = true,
+                exposure_lower = s.exposureRange.first,
+                exposure_upper = s.exposureRange.last,
+                stream_protocol = currentMode,
+                server_port = 8080, // TODO - Give users option to modify it
+                zoom_max = maxZoom,
+                zoom_min = minZoom,
+                has_zoom = maxZoom > minZoom,
+                rtsp_port = if (currentMode == StreamMode.H264_RTSP) _streamConfig.value.rtspPort else null,
+                fps = s.targetFps,
+                input_source = if (_streamConfig.value.source == StreamSource.SCREEN) "screen" else "camera",
+                encode_latency_ms = if (currentMode == StreamMode.MJPEG) measuredEncodeMs else _streamStats.value.encodeLatencyMs
+            )
+        }
+
+        // 3. Settings Provider
+        VideoStreamServer.settingsProvider = {
+            val s = _settings.value
+            val streamSize = if (_streamMode.value == StreamMode.H264_RTSP) {
+                val width = rtspCamera?.streamWidth ?: 0
+                val height = rtspCamera?.streamHeight ?: 0
+                if (width > 0 && height > 0) Size(width, height) else s.resolution.size
+            } else {
+                s.activeSize ?: s.resolution.size
+            }
+            VideoStreamServer.SettingsResponse(
+                camera = if (s.lensFacing == CameraSelector.LENS_FACING_BACK) "back" else "front",
+                // Use the active CameraX analysis size for MJPEG and the RootEncoder size for RTSP.
+                resolution_str = "${streamSize.width}x${streamSize.height}",
+                zoom = s.zoom,
+                flash = s.isFlashEnabled,
+                exposure_index = s.exposureIndex,
+                focus_mode = if (s.focusMode == FocusMode.AUTO) 0 else 1,
+                focus_distance = s.focusDistance*1000,
+                stream_quality = s.jpegQuality,
+                has_flash_unit = s.hasFlashUnit,
+                fps = s.targetFps,
+            )
+        }
+
+        VideoStreamServer.statsProvider = {
+            val encodeLatencyMs = if (_streamMode.value == StreamMode.MJPEG) measuredEncodeMs else _streamStats.value.encodeLatencyMs
+            if (!_statisticsEnabled.value) {
+                VideoStreamServer.StatsResponse(null, null, null, null, null, null, encode_latency_ms = encodeLatencyMs)
+            } else {
+            val cpuSnapshot = runCatching {
+                val cpuLine = File("/proc/stat").useLines { lines -> lines.firstOrNull() }
+                    ?: throw IllegalStateException("CPU statistics are unavailable")
+                val values = cpuLine.trim().split(Regex("\\s+")).drop(1).map(String::toLong)
+                if (values.size < 4) throw IllegalStateException("CPU statistics are incomplete")
+                val total = values.sum()
+                val idle = values[3] + (values.getOrNull(4) ?: 0L)
+                total to (total - idle)
+            }.getOrNull()
+            val cpuPercent = synchronized(this) {
+                val previousTotal = cpuSampleTotal
+                val previousBusy = cpuSampleBusy
+                cpuSampleTotal = cpuSnapshot?.first
+                cpuSampleBusy = cpuSnapshot?.second
+                if (cpuSnapshot == null || previousTotal == null || previousBusy == null) {
+                    null
+                } else {
+                    val totalDelta = (cpuSnapshot.first - previousTotal).coerceAtLeast(0L)
+                    val busyDelta = (cpuSnapshot.second - previousBusy).coerceAtLeast(0L)
+                    if (totalDelta == 0L) null else
+                        (busyDelta.toDouble() / totalDelta * 100.0).coerceIn(0.0, 100.0).toFloat()
+                }
+            }
+            val batteryInfo = appContext
+                ?.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val batteryTempC = batteryInfo
+                ?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1)
+                ?.takeIf { it >= 0 }
+                ?.div(10f)
+            val batteryLevel = batteryInfo?.let { intent ->
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                if (level >= 0 && scale > 0) (level * 100f / scale).toInt().coerceIn(0, 100) else null
+            }
+            val batteryStatus = batteryInfo?.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            val isCharging = batteryStatus?.let { it == BatteryManager.BATTERY_STATUS_CHARGING }
+            val rtspCameraActive = _streamMode.value == StreamMode.H264_RTSP && rtspCamera != null
+            val configuredFps = _settings.value.targetFps.takeIf { it > 0 } ?: 30
+            VideoStreamServer.StatsResponse(
+                mobile_cpu_percent = cpuPercent,
+                mobile_battery_temp_c = batteryTempC,
+                mobile_battery_level_percent = batteryLevel,
+                mobile_is_charging = isCharging,
+                mobile_fps = if (_streamMode.value == StreamMode.MJPEG) measuredMjpegFps
+                    else if (rtspCameraActive) (rtspMeasuredFps ?: configuredFps.toFloat()) else null,
+                mobile_bandwidth_mbps = if (_streamMode.value == StreamMode.MJPEG)
+                    VideoStreamServer.currentMjpegBandwidthMbps()
+                    else VideoStreamServer.currentRtspBandwidthMbps(),
+                mobile_frame_bytes = if (_streamMode.value == StreamMode.MJPEG)
+                    lastJpegBytes.takeIf { it > 0 } else null,
+                mobile_capture_fps = if (_streamMode.value == StreamMode.MJPEG) measuredSourceFps
+                    else if (rtspCameraActive) rtspMeasuredFps else null,
+                mobile_encode_ms = encodeLatencyMs,
+                encode_latency_ms = encodeLatencyMs,
+                mobile_encoder = if (_streamMode.value == StreamMode.MJPEG) {
+                    when {
+                        usingHardwareJpeg -> "hw"
+                        HardwareJpegEncoder.lastFailure != null ->
+                            "sw: ${HardwareJpegEncoder.lastFailure}"
+                        else -> "sw"
+                    }
+                } else null,
+                mobile_fps_range = if (rtspCameraActive) {
+                    listOfNotNull(
+                        rtspAppliedFpsRange?.let { "applied=$it" },
+                        rtspSupportedFpsRanges?.let { "supported=$it" }
+                    ).joinToString(" ").ifEmpty { null }
+                } else null
+            )
+            }
+        }
+
+        // 4. Remote Control Settings Callback
+        VideoStreamServer.onSettingsUpdated = { update ->
+            val isRtspActive = _streamMode.value == StreamMode.H264_RTSP && rtspCamera != null
+            val requestedRes = update.resolution_str?.let { rs ->
+                resolutionsForCurrentMode().find { it.key == rs }
+            }
+
+            if (update.resolution_str != null && isRtspActive) {
+                "Cannot change resolution while RTSP stream is active. Stop the stream first."
+            } else if (update.resolution_str != null && requestedRes == null) {
+                // Reject sizes this camera does not offer
+                "Resolution ${update.resolution_str} is not supported by this camera."
+            } else {
+                viewModelScope.launch(Dispatchers.Main) {
+                    update.switchCamera?.let { if (it) switchCamera() }
+
+                    update.autofocus?.let { enable ->
+                        if (enable) {
+                            _settings.value = _settings.value.copy(focusMode = FocusMode.AUTO)
+                            cancelFocusAndMetering()
+                        }
+                    }
+                    update.focus_distance?.let { dist ->
+                        _settings.value = _settings.value.copy(focusMode = FocusMode.MANUAL)
+                        val normalized = (dist.coerceIn(1f, 1000f) - 1f) / 999f
+                        setFocusDistance(normalized)
+                    }
+                    update.focus_mode?.let {mode ->
+                        Log.d("AWA","$mode")
+                        if (mode == 1 ){
+                            _settings.value = _settings.value.copy(focusMode = FocusMode.MANUAL)
+                        }
+                        else if (mode == 0){
+                            _settings.value = _settings.value.copy(focusMode = FocusMode.AUTO)
+                            cancelFocusAndMetering()
+                        }
+                    }
+                    update.exposure_index?.let { setExposure(it) }
+
+                    update.flash?.let { enable ->
+                        if (_streamMode.value == StreamMode.MJPEG && mjpegCamera?.cameraInfo?.hasFlashUnit() == false) {
+                            return@let
+                        }
+                        _settings.value = _settings.value.copy(isFlashEnabled = enable)
+                        applyFlash(enable)
+                    }
+
+                    update.zoom?.let { setZoom(it) }
+
+                    requestedRes?.let { setResolution(it) }
+                    update.camera?.let { state ->
+                        val requestedFacing = if (state == "back") CameraSelector.LENS_FACING_BACK else CameraSelector.LENS_FACING_FRONT
+                        if (_settings.value.lensFacing != requestedFacing) {
+                            setCameraFacing(back = state == "back")
+                        }
+                    }
+                    update.stream_quality?.let { value ->
+                        _settings.value = _settings.value.copy(jpegQuality = value.coerceIn(10, 100))
+                    }
+                    update.fps?.let { setTargetFps(it) }
+                }
+                null
+            }
+        }
+
+        VideoStreamServer.audioProvider = {
+            VideoStreamServer.AudioStateResponse(
+                enabled = _audioEnabled.value && _hasAudioPermission.value,
+                muted = _audioMuted.value,
+                permission_granted = _hasAudioPermission.value,
+                supported_in_mode = _streamMode.value == StreamMode.H264_RTSP
+            )
+        }
+
+        VideoStreamServer.onAudioUpdated = { update ->
+            val wantsEnable = update.enabled == true
+            if (wantsEnable && !hasRecordAudioPermission()) {
+                "RECORD_AUDIO permission has not been granted on the phone."
+            } else {
+                viewModelScope.launch(Dispatchers.Main) {
+                    update.enabled?.let { setAudioEnabled(it) }
+                    update.muted?.let { setAudioMuted(it) }
+                }
+                null
+            }
+        }
+
+        VideoStreamServer.start(8080)
+        StreamForegroundService.onStopRequested = {
+            mainHandler.post {
+                if (_isServerRunning.value) toggleServer()
+            }
+        }
+        if (_wirelessDiscoveryEnabled.value) {
+            registerDiscoveryService(context.applicationContext)
+        }
+        // Do not unexpectedly auto-push or auto-capture screen on cold launch
+        if (sanitizedConfig.isPushMode || sanitizedConfig.source == StreamSource.SCREEN) {
+            _isServerRunning.value = false
+        }
+        if (_isServerRunning.value) {
+            if (_streamMode.value == StreamMode.H264_RTSP && isRtspServerMode()) {
+                startRtspWakeListener()
+            } else if (_streamMode.value == StreamMode.MJPEG) {
+                syncMjpegStandaloneAudio(shouldRun = true)
+            }
+            if (_backgroundStreamingEnabled.value) {
+                StreamForegroundService.start(
+                    context.applicationContext,
+                    withMicrophone = shouldStreamAudio(),
+                    isStreaming = false
+                )
+            }
+        }
+    }
+
+    private fun hasRecordAudioPermission(): Boolean {
+        val ctx = appContext ?: return false
+        return ContextCompat.checkSelfPermission(
+            ctx,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    /** Called by UI after runtime permission result or resume. */
+    fun refreshAudioPermission(enableIfGranted: Boolean = false) {
+        val granted = hasRecordAudioPermission()
+        _hasAudioPermission.value = granted
+        val prefs = appContext?.getSharedPreferences("awacast_settings", Context.MODE_PRIVATE)
+        if (!granted) {
+            if (_audioEnabled.value) {
+                _audioEnabled.value = false
+                if (_streamMode.value == StreamMode.H264_RTSP && rtspCamera != null) {
+                    restartRtspCamera("audio permission revoked")
+                }
+            }
+            return
+        }
+        // Granting the permission no longer turns audio on by itself: the
+        // desktop's audio switch is the control surface, and it sends the
+        // explicit enable below.
+        if (enableIfGranted) {
+            setAudioEnabled(true)
+        }
+    }
+
+    fun setAudioEnabled(enabled: Boolean) {
+        val prefs = appContext?.getSharedPreferences("awacast_settings", Context.MODE_PRIVATE)
+        if (enabled && !hasRecordAudioPermission()) {
+            _hasAudioPermission.value = false
+            _audioEnabled.value = false
+            return
+        }
+        val changed = _audioEnabled.value != enabled
+        _audioEnabled.value = enabled
+        val updatedConfig = _streamConfig.value.copy(audioEnabled = enabled)
+        _streamConfig.value = updatedConfig
+        prefs?.let { StreamConfigStore.save(it, updatedConfig) }
+        if (changed && _streamMode.value == StreamMode.H264_RTSP && rtspCamera != null) {
+            // Restart RTSP so the SDP adds/removes the AAC track cleanly.
+            restartRtspCamera("audio enabled=$enabled")
+        }
+    }
+
+    fun setAudioSampleRate(rate: Int) {
+        val enumRate = AudioSampleRate.fromHz(rate) ?: return
+        setAudioSampleRateEnum(enumRate)
+    }
+
+    /**
+     * Updates the typed StreamConfig with full validation & auto-fallback.
+     * Blocked while streaming/listening is active unless [allowWhileLocked] is explicitly set.
+     */
+    fun updateStreamConfig(
+        allowWhileLocked: Boolean = false,
+        validateAudioHardware: Boolean = false,
+        transform: (StreamConfig) -> StreamConfig
+    ) {
+        if (!allowWhileLocked && isStreamConfigLocked()) return
+        val previous = _streamConfig.value
+        val candidate = transform(previous)
+        var next = StreamConfigValidator.sanitize(
+            config = candidate,
+            caps = _hardwareCodecCapabilities.value,
+            apiLevel = Build.VERSION.SDK_INT,
+            hardwareSupportedHz = _supportedAudioSampleRates.value.toSet()
+        )
+        if (validateAudioHardware) {
+            next = verifyAudioRecordSupportOrFallback(next, showToast = true)
+        }
+        if (next == previous) return
+
+        _streamConfig.value = next
+        _audioEnabled.value = next.audioEnabled && hasRecordAudioPermission()
+        _audioSampleRate.value = next.audioSampleRate.hz
+        if (_settings.value.jpegQuality != next.jpegQuality) {
+            _settings.value = _settings.value.copy(jpegQuality = next.jpegQuality)
+        }
+        appContext?.let { StreamConfigStore.save(it, next) }
+
+        val targetMode = if (next.protocol == StreamProtocol.HTTP_MJPEG) {
+            StreamMode.MJPEG
+        } else {
+            StreamMode.H264_RTSP
+        }
+        val discoveryChanged = _streamMode.value != targetMode ||
+            previous.source != next.source ||
+            previous.rtspPort != next.rtspPort ||
+            previous.httpPort != next.httpPort
+        if (_streamMode.value != targetMode) {
+            _streamMode.value = targetMode
+            refreshResolutions()
+        }
+        if (discoveryChanged && _wirelessDiscoveryEnabled.value) {
+            AwaDiscovery.unregister()
+            appContext?.let { registerDiscoveryService(it) }
+        }
+    }
+
+    fun setStreamSource(source: StreamSource) {
+        if (_streamConfig.value.source == source) return
+        // Cleanly stop any active stream/server before switching between Camera and Screen Mirroring
+        if (_isServerRunning.value || screenEngine != null || streamEngine != null || whipEngine != null || mjpegCamera != null) {
+            _isServerRunning.value = false
+            stopActiveStream()
+            stopScreenMirroring(stoppedBySystem = false)
+            appContext?.let { StreamForegroundService.stop(it) }
+        }
+        updateStreamConfig(allowWhileLocked = true) { it.copy(source = source) }
+    }
+
+    fun setScreenAudioSource(audioSource: ScreenAudioSource) = updateStreamConfig {
+        it.copy(screenAudioSource = audioSource)
+    }
+
+    fun setScreenOrientationMode(mode: ScreenOrientationMode) = updateStreamConfig {
+        it.copy(screenOrientationMode = mode)
+    }
+
+    fun setScreenResolution(resolution: ScreenCanvasResolution) = updateStreamConfig {
+        it.copy(screenResolution = resolution)
+    }
+
+    fun setStreamProtocol(protocol: StreamProtocol) = updateStreamConfig { it.copy(protocol = protocol) }
+    fun refreshScreenCapabilities() {
+        val ctx = appContext ?: return
+        val cfg = _streamConfig.value
+        val caps = HardwareCodecDetector.probeScreenCapabilities(
+            context = ctx,
+            videoCodec = cfg.videoCodec,
+            selectedResolutionKey = cfg.screenResolutionKey
+        )
+        _screenHardwareCapabilities.value = caps
+
+        // Clamp screenResolutionKey and screenTargetFps to hardware-supported options
+        val validKey = if (caps.supportedResolutions.any { it.key == cfg.screenResolutionKey }) {
+            cfg.screenResolutionKey
+        } else {
+            caps.supportedResolutions.firstOrNull { it.shortEdge == 1080 }?.key
+                ?: caps.supportedResolutions.firstOrNull()?.key
+                ?: cfg.screenResolutionKey
+        }
+        val validFps = if (cfg.screenTargetFps in caps.supportedFpsOptions) {
+            cfg.screenTargetFps
+        } else if (cfg.screenTargetFps > 0) {
+            // Smoothly step down to the highest hardware-legal FPS <= previous choice
+            val legalNonZero = caps.supportedFpsOptions.filter { it > 0 }
+            legalNonZero.filter { it <= cfg.screenTargetFps }.maxOrNull()
+                ?: legalNonZero.maxOrNull()
+                ?: 0
+        } else {
+            0
+        }
+        if (validKey != cfg.screenResolutionKey || validFps != cfg.screenTargetFps) {
+            val updated = cfg.copy(screenResolutionKey = validKey, screenTargetFps = validFps)
+            _streamConfig.value = updated
+            StreamConfigStore.save(ctx, updated)
+        }
+    }
+
+    fun setScreenResolutionKey(key: String) {
+        updateStreamConfig { it.copy(screenResolutionKey = key) }
+        refreshScreenCapabilities()
+    }
+
+    fun setScreenTargetFps(fps: Int) {
+        val allowed = _screenHardwareCapabilities.value.supportedFpsOptions
+        val clamped = if (fps in allowed) fps else 0
+        updateStreamConfig { it.copy(screenTargetFps = clamped) }
+    }
+
+    fun setVideoCodec(codec: VideoCodec) {
+        updateStreamConfig { it.copy(videoCodec = codec) }
+        refreshScreenCapabilities()
+    }
+    fun setAudioCodec(codec: AudioCodec) = updateStreamConfig(validateAudioHardware = true) { it.copy(audioCodec = codec) }
+    fun setAudioChannel(channel: AudioChannel) = updateStreamConfig(validateAudioHardware = true) { it.copy(audioChannel = channel) }
+    fun setAudioSampleRateEnum(rate: AudioSampleRate) = updateStreamConfig(validateAudioHardware = true) { it.copy(audioSampleRate = rate) }
+    fun setAudioBitDepth(depth: AudioBitDepth) = updateStreamConfig(validateAudioHardware = true) { it.copy(audioBitDepth = depth) }
+    fun setAudioBitrateBps(bps: Int) = updateStreamConfig { it.copy(audioBitrateBps = bps) }
+
+    fun setRtspTransport(transport: RtspTransport) = updateStreamConfig { it.copy(rtspTransport = transport) }
+    fun setRtspMode(mode: RtspMode) = updateStreamConfig { it.copy(rtspMode = mode) }
+    fun setRtspPort(port: Int) = updateStreamConfig { it.copy(rtspPort = port) }
+    fun setRtspPushUrl(url: String) = updateStreamConfig { it.copy(rtspPushUrl = url.trim()) }
+    fun setRtspAuth(username: String, password: String) = updateStreamConfig {
+        it.copy(rtspUsername = username.trim(), rtspPassword = password)
+    }
+
+    fun setSrtMode(mode: SrtMode) = updateStreamConfig { it.copy(srtMode = mode) }
+    fun setSrtLatencyMs(latencyMs: Int) = updateStreamConfig { it.copy(srtLatencyMs = latencyMs) }
+    fun setSrtPort(port: Int) = updateStreamConfig { it.copy(srtPort = port) }
+    fun setSrtPushUrl(url: String) = updateStreamConfig { it.copy(srtPushUrl = url.trim()) }
+    fun setSrtStreamId(streamId: String) = updateStreamConfig { it.copy(srtStreamId = streamId.trim()) }
+    fun setSrtPassphrase(passphrase: String) = updateStreamConfig { it.copy(srtPassphrase = passphrase) }
+
+    fun setRtmpUrl(url: String) = updateStreamConfig { it.copy(rtmpUrl = url.trim()) }
+    fun setEnhancedRtmp(enabled: Boolean) = updateStreamConfig { it.copy(enhancedRtmp = enabled) }
+
+    fun setWhipUrl(url: String) = updateStreamConfig { it.copy(whipUrl = url.trim()) }
+    fun setWhipBearerToken(token: String) = updateStreamConfig { it.copy(whipBearerToken = token.trim()) }
+    fun setWhipIceServer(iceServer: String) = updateStreamConfig { it.copy(whipIceServer = iceServer.trim()) }
+
+    fun setHttpPort(port: Int) = updateStreamConfig { it.copy(httpPort = port) }
+    fun setMjpegStandaloneRtspAudio(enabled: Boolean) = updateStreamConfig {
+        it.copy(mjpegStandaloneRtspAudio = enabled)
+    }
+
+    /**
+     * Calls AudioRecord.getMinBufferSize() before capture; if unsupported (<= 0),
+     * displays a Toast and automatically falls back to 48 kHz / 16-bit.
+     */
+    fun validateAudioCaptureBeforeStart(showToast: Boolean = true): StreamConfig {
+        val current = _streamConfig.value
+        val verified = verifyAudioRecordSupportOrFallback(current, showToast = showToast)
+        if (verified != current) {
+            _streamConfig.value = verified
+            _audioSampleRate.value = verified.audioSampleRate.hz
+            appContext?.let { StreamConfigStore.save(it, verified) }
+        }
+        return verified
+    }
+
+    private fun verifyAudioRecordSupportOrFallback(config: StreamConfig, showToast: Boolean): StreamConfig {
+        val minBuf = HardwareCodecDetector.queryMinAudioBufferSize(
+            sampleRate = config.audioSampleRate,
+            channel = config.audioChannel,
+            bitDepth = config.audioBitDepth
+        )
+        if (minBuf > 0) return config
+
+        Log.w(
+            "AWA",
+            "AudioRecord rejected rate=${config.audioSampleRate.hz} ch=${config.audioChannel.count} " +
+                "depth=${config.audioBitDepth.bits} (minBuf=$minBuf); falling back to 48kHz / 16-bit"
+        )
+        if (showToast) {
+            appContext?.let { ctx ->
+                mainHandler.post {
+                    Toast.makeText(
+                        ctx,
+                        "当前音频参数不受设备支持，已自动回退至 48kHz / 16-bit",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+        return config.copy(
+            audioSampleRate = AudioSampleRate.SR_48000,
+            audioBitDepth = AudioBitDepth.BIT_16
+        )
+    }
+
+    fun setAudioMuted(muted: Boolean) {
+        _audioMuted.value = muted
+        appContext?.getSharedPreferences("awacast_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("audio_muted", muted)?.apply()
+        applyAudioMuteState()
+    }
+
+    fun toggleAudioMuted() {
+        setAudioMuted(!_audioMuted.value)
+    }
+
+    private fun shouldStreamAudio(): Boolean =
+        _audioEnabled.value && hasRecordAudioPermission()
+
+    private fun isRtspServerMode(): Boolean =
+        _streamConfig.value.protocol == StreamProtocol.RTSP && _streamConfig.value.rtspMode == RtspMode.SERVER
+
+    private fun syncMjpegStandaloneAudio(shouldRun: Boolean) {
+        val cfg = _streamConfig.value
+        val wantStandalone = shouldRun &&
+            cfg.protocol == StreamProtocol.HTTP_MJPEG &&
+            cfg.mjpegStandaloneRtspAudio &&
+            shouldStreamAudio()
+        if (!wantStandalone) {
+            standaloneAudioEngine.stop()
+            return
+        }
+        if (standaloneAudioEngine.isRunning) return
+        val verified = validateAudioCaptureBeforeStart(showToast = true)
+        val ok = standaloneAudioEngine.start(
+            config = verified,
+            port = verified.rtspPort,
+            avSyncClock = AvSyncClock(),
+            startMuted = _audioMuted.value || _audioInterrupted.value
+        )
+        Log.i("AWA", "HTTP-MJPEG standalone RTSP audio port=${verified.rtspPort} started=$ok")
+    }
+
+    private fun applyAudioMuteState() {
+        val shouldMute = _audioMuted.value || _audioInterrupted.value
+        streamEngine?.setAudioMuted(shouldMute)
+        screenEngine?.setAudioMuted(shouldMute)
+        whipEngine?.setAudioMuted(shouldMute)
+        standaloneAudioEngine.setMuted(shouldMute)
+    }
+
+    /**
+     * Starts Screen Mirroring after the Activity receives MediaProjection consent (`resultCode + data`).
+     * Enforces Android 14/15/16+ sequence: starts [ScreenCaptureService] in foreground FIRST,
+     * obtains [android.media.projection.MediaProjection] inside the service, and only then starts
+     * either [WebRtcWhipStreamEngine] (for WHIP) or [RootEncoderScreenEngine] (for RTSP/SRT/RTMP).
+     */
+    fun startScreenMirroring(resultCode: Int, data: Intent) {
+        val ctx = appContext ?: return
+        val cfg = _streamConfig.value
+        if (cfg.isPushMode && RootEncoderConfigMapper.resolveTargetPushUrl(cfg).isNullOrBlank()) {
+            mainHandler.post {
+                Toast.makeText(ctx, "请先在设置中填写目标推流 URL", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        stopActiveStream()
+        StreamForegroundService.stop(ctx)
+        stopScreenMirroring(stoppedBySystem = false)
+
+        _lastStreamError.value = null
+        _isServerRunning.value = true
+
+        ScreenCaptureService.onProjectionRevoked = {
+            mainHandler.post {
+                if (screenEngine != null || whipEngine != null || _isServerRunning.value) {
+                    stopScreenMirroring(stoppedBySystem = true)
+                }
+            }
+        }
+
+        val needsMic = cfg.screenRequiresMicPermission && hasRecordAudioPermission()
+        ScreenCaptureService.startForProjection(
+            context = ctx,
+            resultCode = resultCode,
+            data = data,
+            withMicrophone = needsMic,
+            onReady = {
+                mainHandler.post {
+                    if (cfg.protocol == StreamProtocol.WEBRTC_WHIP) {
+                        startWhipEngine(cfg)
+                    } else {
+                        launchScreenEngineAfterForegroundReady(ctx, cfg)
+                    }
+                }
+            },
+            onFailed = { reason ->
+                mainHandler.post {
+                    _lastStreamError.value = reason
+                    _isServerRunning.value = false
+                    Toast.makeText(ctx, "投屏服务启动失败: $reason", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+    }
+
+    private fun startWhipEngine(cfg: StreamConfig) {
+        val ctx = appContext ?: return
+        if (!_isServerRunning.value) {
+            if (cfg.source == StreamSource.SCREEN) ScreenCaptureService.stop(ctx)
+            return
+        }
+        stopWhipEngine()
+        standaloneAudioEngine.stop()
+
+        val s = _settings.value
+        val lowLat = _lowLatencyMode.value
+        val screenCaps = _screenHardwareCapabilities.value
+        val isScreen = cfg.source == StreamSource.SCREEN
+        val (w, h) = if (isScreen) {
+            cfg.resolveScreenCanvasDimensions(displayIsLandscape = true)
+        } else {
+            s.resolution.size.width to s.resolution.size.height
+        }
+        val fps = if (isScreen) {
+            cfg.screenTargetFps.takeIf { it > 0 } ?: minOf(screenCaps.maxDisplayRefreshHz, 60).coerceAtLeast(30)
+        } else {
+            s.targetFps.takeIf { it > 0 } ?: 30
+        }
+        val customBitrateKbps = _rtspBitrateKbps.value
+        val targetBitrate = when {
+            customBitrateKbps > 0 -> customBitrateKbps * 1_000
+            lowLat -> lowLatencyBitrateFor(Size(w, h), fps)
+            else -> qualityBitrateFor(Size(w, h), fps)
+        }
+        val wantAudio = if (isScreen) {
+            cfg.screenAudioSource == ScreenAudioSource.MICROPHONE && hasRecordAudioPermission()
+        } else {
+            shouldStreamAudio()
+        }
+
+        var createdEngine: WebRtcWhipStreamEngine? = null
+        val engine = WebRtcWhipStreamEngine(
+            context = ctx,
+            isBackCameraProvider = { _settings.value.lensFacing == CameraSelector.LENS_FACING_BACK },
+            mediaProjectionProvider = { ScreenCaptureService.currentProjection },
+            onCanvasSizeChanged = { cw, ch ->
+                mainHandler.post { _activeScreenSize.value = Size(cw, ch) }
+            },
+            listener = object : StreamEngineListener {
+                override fun onStateChanged(state: StreamEngineState) {
+                    mainHandler.post {
+                        if (whipEngine === createdEngine) _streamEngineState.value = state
+                    }
+                }
+
+                override fun onConnected() {
+                    mainHandler.post {
+                        if (whipEngine !== createdEngine) return@post
+                        _lastStreamError.value = null
+                        _isPreviewActive.value = true
+                        _activeClientCount.value = 1
+                    }
+                }
+
+                override fun onDisconnected() {
+                    mainHandler.post {
+                        if (whipEngine !== createdEngine) return@post
+                        _isPreviewActive.value = false
+                        _activeClientCount.value = 0
+                    }
+                }
+
+                override fun onConnectionFailed(reason: String) {
+                    mainHandler.post {
+                        if (whipEngine !== createdEngine) return@post
+                        _lastStreamError.value = reason
+                        Toast.makeText(ctx, "WebRTC WHIP 失败: $reason", Toast.LENGTH_SHORT).show()
+                        if (isScreen) {
+                            stopScreenMirroring(stoppedBySystem = false)
+                        } else {
+                            _isServerRunning.value = false
+                            stopWhipEngine()
+                        }
+                    }
+                }
+
+                override fun onAuthError() {
+                    mainHandler.post {
+                        if (whipEngine !== createdEngine) return@post
+                        _lastStreamError.value = "WHIP Authentication failed"
+                        Toast.makeText(ctx, "WHIP 鉴权失败，请检查 Bearer Token", Toast.LENGTH_SHORT).show()
+                    }
+                }
+
+                override fun onBitrateChanged(totalBps: Long) {
+                    VideoStreamServer.setRtspBandwidthMbps(totalBps / 1_000_000f)
+                }
+
+                override fun onFpsMeasured(fps: Int) {
+                    rtspMeasuredFps = fps.toFloat()
+                    mainHandler.post {
+                        if (whipEngine === createdEngine) _liveFps.value = fps
+                    }
+                }
+
+                override fun onStatsUpdated(stats: StreamStats) {
+                    mainHandler.post {
+                        if (whipEngine === createdEngine) _streamStats.value = stats
+                    }
+                }
+            }
+        )
+        createdEngine = engine
+        whipEngine = engine
+        _isCameraActive.value = true
+        _streamStats.value = StreamStats()
+
+        val started = engine.start(
+            StreamStartRequest(
+                config = cfg,
+                video = StreamVideoParams(
+                    width = w,
+                    height = h,
+                    fps = fps,
+                    bitrateBps = targetBitrate,
+                    iFrameIntervalSec = if (lowLat || cfg.videoCodec == VideoCodec.H265) 1 else 2,
+                    rotationDegrees = 0,
+                    lowLatency = lowLat
+                ),
+                enableAudio = wantAudio,
+                startMuted = _audioMuted.value || _audioInterrupted.value
+            )
+        )
+        rtspAudioPrepared = engine.activeAudioPrepared
+        if (started) {
+            if (!isScreen) {
+                StreamForegroundService.start(ctx, withMicrophone = rtspAudioPrepared, isStreaming = true)
+                if (_showLocalPreview.value) {
+                    _previewSurfaceEpoch.value++
+                } else {
+                    applyRtspPreviewSurface()
+                }
+            }
+        } else {
+            if (isScreen) {
+                stopScreenMirroring(stoppedBySystem = false)
+            } else {
+                _isServerRunning.value = false
+                stopWhipEngine()
+            }
+        }
+    }
+
+    private fun stopWhipEngine() {
+        val engine = whipEngine
+        whipEngine = null
+        runCatching { engine?.stop() }
+        if (streamEngine == null && screenEngine == null) {
+            _streamStats.value = StreamStats()
+            _streamEngineState.value = StreamEngineState.IDLE
+            _isCameraActive.value = mjpegCamera != null
+            _isPreviewActive.value = false
+            _activeClientCount.value = jpegViewerCount.get()
+            if (mjpegCamera == null) _liveFps.value = 0
+        }
+    }
+
+    private fun launchScreenEngineAfterForegroundReady(ctx: Context, cfg: StreamConfig) {
+        if (!_isServerRunning.value) {
+            ScreenCaptureService.stop(ctx)
+            return
+        }
+        val lowLat = _lowLatencyMode.value
+        val screenCaps = _screenHardwareCapabilities.value
+        val fps = cfg.screenTargetFps.takeIf { it > 0 }
+            ?: minOf(screenCaps.maxDisplayRefreshHz, 60).coerceAtLeast(30)
+        val customBitrateKbps = _rtspBitrateKbps.value
+        val (canvasLong, canvasShort) = cfg.resolveScreenCanvasDimensions(displayIsLandscape = true)
+        val defaultSize = Size(canvasLong, canvasShort)
+        val targetBitrate = when {
+            customBitrateKbps > 0 -> customBitrateKbps * 1_000
+            lowLat -> lowLatencyBitrateFor(defaultSize, fps)
+            else -> qualityBitrateFor(defaultSize, fps)
+        }
+        val iFrameInterval = if (lowLat || cfg.videoCodec == VideoCodec.H265) 1 else 2
+
+        val wantAudio = cfg.screenAudioSource != ScreenAudioSource.NONE &&
+            (!cfg.screenRequiresMicPermission || hasRecordAudioPermission())
+        val effectiveCfg = if (wantAudio) validateAudioCaptureBeforeStart(showToast = true) else cfg
+
+        var createdEngine: RootEncoderScreenEngine? = null
+        val engine = RootEncoderScreenEngine(
+            context = ctx,
+            mediaProjectionProvider = { ScreenCaptureService.currentProjection },
+            onCanvasSizeChanged = { w, h ->
+                mainHandler.post { _activeScreenSize.value = Size(w, h) }
+            },
+            listener = object : StreamEngineListener {
+                override fun onStateChanged(state: StreamEngineState) {
+                    mainHandler.post {
+                        if (screenEngine === createdEngine) _streamEngineState.value = state
+                    }
+                }
+
+                override fun onConnected() {
+                    mainHandler.post {
+                        if (screenEngine !== createdEngine) return@post
+                        _lastStreamError.value = null
+                        if (effectiveCfg.isPushMode) {
+                            _isPreviewActive.value = true
+                            _activeClientCount.value = 1
+                        }
+                    }
+                }
+
+                override fun onDisconnected() {
+                    mainHandler.post {
+                        if (screenEngine !== createdEngine) return@post
+                        if (effectiveCfg.isPushMode) {
+                            _isPreviewActive.value = false
+                            _activeClientCount.value = 0
+                        }
+                    }
+                }
+
+                override fun onConnectionFailed(reason: String) {
+                    mainHandler.post {
+                        if (screenEngine !== createdEngine) return@post
+                        _lastStreamError.value = reason
+                        Toast.makeText(ctx, "投屏连接失败: $reason", Toast.LENGTH_SHORT).show()
+                        if (effectiveCfg.isPushMode) {
+                            stopScreenMirroring(stoppedBySystem = false)
+                        }
+                    }
+                }
+
+                override fun onAuthError() {
+                    mainHandler.post {
+                        if (screenEngine !== createdEngine) return@post
+                        _lastStreamError.value = "Authentication failed"
+                        Toast.makeText(ctx, "推流鉴权失败，请检查用户名/密码", Toast.LENGTH_SHORT).show()
+                    }
+                }
+
+                override fun onClientCountChanged(count: Int) {
+                    mainHandler.post {
+                        if (screenEngine !== createdEngine) return@post
+                        _activeClientCount.value = count
+                        _isPreviewActive.value = count > 0
+                    }
+                }
+
+                override fun onBitrateChanged(totalBps: Long) {
+                    VideoStreamServer.setRtspBandwidthMbps(totalBps / 1_000_000f)
+                }
+
+                override fun onFpsMeasured(fps: Int) {
+                    rtspMeasuredFps = fps.toFloat()
+                    mainHandler.post {
+                        if (screenEngine === createdEngine) _liveFps.value = fps
+                    }
+                }
+
+                override fun onStatsUpdated(stats: StreamStats) {
+                    mainHandler.post {
+                        if (screenEngine === createdEngine) _streamStats.value = stats
+                    }
+                }
+            }
+        )
+        createdEngine = engine
+        screenEngine = engine
+        _isCameraActive.value = true
+
+        val started = engine.start(
+            StreamStartRequest(
+                config = effectiveCfg,
+                video = StreamVideoParams(
+                    width = defaultSize.width,
+                    height = defaultSize.height,
+                    fps = fps,
+                    bitrateBps = targetBitrate,
+                    iFrameIntervalSec = iFrameInterval,
+                    rotationDegrees = 0,
+                    lowLatency = lowLat
+                ),
+                enableAudio = wantAudio,
+                startMuted = _audioMuted.value || _audioInterrupted.value
+            )
+        )
+        rtspAudioPrepared = engine.activeAudioPrepared
+        if (!started) {
+            stopScreenMirroring(stoppedBySystem = false)
+        }
+    }
+
+    fun stopScreenMirroring(stoppedBySystem: Boolean = false) {
+        val hadActive = screenEngine != null || whipEngine != null || ScreenCaptureService.currentProjection != null
+        val engine = screenEngine
+        screenEngine = null
+        runCatching { engine?.stop() }
+        stopWhipEngine()
+        ScreenCaptureService.onProjectionRevoked = null
+        appContext?.let { ScreenCaptureService.stop(it) }
+        _activeScreenSize.value = null
+        _streamStats.value = StreamStats()
+        if (_streamConfig.value.source == StreamSource.SCREEN) {
+            _isServerRunning.value = false
+            _isCameraActive.value = false
+            _isPreviewActive.value = false
+            _activeClientCount.value = 0
+            _liveFps.value = 0
+            _streamEngineState.value = StreamEngineState.IDLE
+        }
+        if (stoppedBySystem && hadActive) {
+            appContext?.let { ctx ->
+                Toast.makeText(ctx, "投屏已被系统停止", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun registerDiscoveryService(ctx: Context) {
+        val cfg = _streamConfig.value
+        val sPort = if (cfg.protocol == StreamProtocol.HTTP_MJPEG) cfg.httpPort else cfg.rtspPort
+        val src = if (cfg.source == StreamSource.SCREEN) "screen" else "camera"
+        AwaDiscovery.register(
+            context = ctx,
+            streamPort = sPort,
+            protocol = _streamMode.value.name,
+            controlPort = cfg.httpPort,
+            source = src,
+        )
+    }
+
+    fun setWirelessDiscoveryEnabled(enabled: Boolean) {
+        _wirelessDiscoveryEnabled.value = enabled
+        appContext?.getSharedPreferences("awacast_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("wireless_discovery_enabled", enabled)?.apply()
+        if (enabled) {
+            appContext?.let { registerDiscoveryService(it) }
+        } else {
+            AwaDiscovery.unregister()
+        }
+    }
+
+    fun setStatisticsEnabled(enabled: Boolean) {
+        _statisticsEnabled.value = enabled
+        appContext?.getSharedPreferences("awacast_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("statistics_enabled", enabled)?.apply()
+    }
+
+    fun setPreviewAspectRatio(ratio: PreviewAspectRatio) {
+        if (_previewAspectRatio.value == ratio) return
+        _previewAspectRatio.value = ratio
+        appContext?.getSharedPreferences("awacast_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putString("preview_aspect_ratio", ratio.storageValue)?.apply()
+        // Sync capture resolution to closest supported size matching the chosen aspect ratio (WYSIWYG)
+        val targetRatio = ratio.ratio ?: return
+        val supported = resolutionsForCurrentMode()
+        if (supported.isEmpty()) return
+        val currentPixels = _settings.value.resolution.size.width.toLong() * _settings.value.resolution.size.height.toLong()
+        val bestMatch = supported
+            .filter { res ->
+                val r = maxOf(res.size.width, res.size.height).toFloat() /
+                    minOf(res.size.width, res.size.height).coerceAtLeast(1).toFloat()
+                abs(r - targetRatio) <= 0.14f
+            }
+            .minByOrNull { res ->
+                val px = res.size.width.toLong() * res.size.height.toLong()
+                abs(px - currentPixels)
+            }
+        if (bestMatch != null && bestMatch != _settings.value.resolution) {
+            setResolution(bestMatch)
+        }
+    }
+
+    fun setRtspBitrateKbps(kbps: Int) {
+        val clamped = kbps.coerceIn(0, 100_000)
+        if (_rtspBitrateKbps.value == clamped) return
+        _rtspBitrateKbps.value = clamped
+        appContext?.getSharedPreferences("awacast_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putInt("rtsp_bitrate_kbps", clamped)?.apply()
+        if (_streamMode.value == StreamMode.H264_RTSP && rtspCamera != null) {
+            restartRtspCamera("bitrate changed to ${clamped}kbps")
+        }
+    }
+
+    fun setLowLatencyMode(enabled: Boolean) {
+        val changed = _lowLatencyMode.value != enabled
+        _lowLatencyMode.value = enabled
+        appContext?.getSharedPreferences("awacast_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("low_latency_mode", enabled)?.apply()
+        if (changed && _streamMode.value == StreamMode.H264_RTSP && rtspCamera != null) {
+            restartRtspCamera("low_latency_mode=$enabled")
+        }
+    }
+
+    fun setBackgroundStreamingEnabled(enabled: Boolean) {
+        _backgroundStreamingEnabled.value = enabled
+        appContext?.getSharedPreferences("awacast_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("background_streaming_enabled", enabled)?.apply()
+        val ctx = appContext ?: return
+        if (enabled && _isServerRunning.value) {
+            StreamForegroundService.start(
+                ctx,
+                withMicrophone = shouldStreamAudio(),
+                isStreaming = rtspCamera != null || mjpegCamera != null
+            )
+        } else if (!enabled && rtspCamera == null && mjpegCamera == null) {
+            StreamForegroundService.stop(ctx)
+        }
+    }
+
+    /** Capped low-latency bitrate scaled by resolution & refresh rate (up to 60 Mbps). */
+    private fun lowLatencyBitrateFor(size: Size, fps: Int = 30): Int {
+        val pixels = size.width.toLong() * size.height.toLong()
+        val base = when {
+            pixels >= 3840L * 2160L -> 18_000_000L
+            pixels >= 2560L * 1200L -> 12_000_000L // 1440p / Native full-screen
+            pixels >= 1920L * 1080L -> 8_000_000L
+            pixels >= 1280L * 720L -> 5_000_000L
+            else -> 3_000_000L
+        }
+        val fpsScale = when {
+            fps >= 144 -> 1.85
+            fps >= 120 -> 1.65
+            fps >= 90 -> 1.35
+            fps >= 60 -> 1.15
+            else -> 1.0
+        }
+        return (base * fpsScale).toLong().coerceIn(2_000_000L, 60_000_000L).toInt()
+    }
+
+    /** Quality-mode bitrate scaled by resolution & refresh rate (up to 60 Mbps). */
+    private fun qualityBitrateFor(size: Size, fps: Int = 30): Int {
+        val pixels = size.width.toLong() * size.height.toLong()
+        val base = when {
+            pixels >= 3840L * 2160L -> 28_000_000L
+            pixels >= 2560L * 1200L -> 22_000_000L // 1440p / Native full-screen
+            pixels >= 1920L * 1080L -> 16_000_000L
+            pixels >= 1280L * 720L -> 8_000_000L
+            else -> 4_000_000L
+        }
+        val fpsScale = when {
+            fps >= 144 -> 1.85
+            fps >= 120 -> 1.65
+            fps >= 90 -> 1.35
+            fps >= 60 -> 1.2
+            else -> 1.0
+        }
+        return (base * fpsScale).toLong().coerceIn(3_000_000L, 60_000_000L).toInt()
+    }
+
+    // --- Unified start/stop ---
+    fun toggleServer() {
+        if (_isServerRunning.value) {
+            _isServerRunning.value = false
+            stopActiveStream()
+            appContext?.let { StreamForegroundService.stop(it) }
+        } else {
+            val cfg = _streamConfig.value
+            if (cfg.isPushMode && RootEncoderConfigMapper.resolveTargetPushUrl(cfg).isNullOrBlank()) {
+                appContext?.let { ctx ->
+                    mainHandler.post {
+                        Toast.makeText(ctx, "请先在设置中填写目标推流 URL", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                return
+            }
+            _lastStreamError.value = null
+            _isServerRunning.value = true
+            when {
+                cfg.protocol == StreamProtocol.WEBRTC_WHIP -> {
+                    standaloneAudioEngine.stop()
+                    startWhipEngine(cfg)
+                }
+                cfg.protocol == StreamProtocol.HTTP_MJPEG -> {
+                    syncMjpegStandaloneAudio(shouldRun = true)
+                    if (hasActiveClient) startActiveStream()
+                }
+                isRtspServerMode() -> {
+                    standaloneAudioEngine.stop()
+                    startRtspWakeListener()
+                }
+                RootEncoderConfigMapper.isRootEncoderProtocol(cfg.protocol) -> {
+                    standaloneAudioEngine.stop()
+                    rtspWakeRequested = true
+                    scheduleRtspCameraStart()
+                }
+            }
+            if (_backgroundStreamingEnabled.value && cfg.protocol != StreamProtocol.WEBRTC_WHIP) {
+                appContext?.let {
+                    StreamForegroundService.start(it, withMicrophone = shouldStreamAudio(), isStreaming = false)
+                }
+            }
+        }
+    }
+
+    fun setStreamMode(mode: StreamMode) {
+        val protocol = if (mode == StreamMode.MJPEG) StreamProtocol.HTTP_MJPEG else StreamProtocol.RTSP
+        setStreamProtocol(protocol)
+    }
+
+    private fun startActiveStream() {
+        when (_streamMode.value) {
+            StreamMode.MJPEG -> {
+                syncMjpegStandaloneAudio(shouldRun = true)
+                _isPreviewActive.value = true
+                if (mjpegCamera == null) bindCamera()
+            }
+            StreamMode.H264_RTSP -> {
+                standaloneAudioEngine.stop()
+                if (isRtspServerMode()) {
+                    startRtspWakeListener()
+                } else {
+                    rtspWakeRequested = true
+                    scheduleRtspCameraStart()
+                }
+            }
+        }
+    }
+
+    private fun stopActiveStream() {
+        standaloneAudioEngine.stop()
+        stopWhipEngine()
+        when (_streamMode.value) {
+            StreamMode.MJPEG -> {
+                unbindCamera()
+                _isPreviewActive.value = false
+            }
+            StreamMode.H264_RTSP -> {
+                stopRtspWakeListener()
+                stopRtspCamera()
+            }
+        }
+        hideLocalPreview(restoreRtspWakeListener = false)
+    }
+
+    // --- Touch-driven local preview ---
+
+    fun setAppForeground(foreground: Boolean) {
+        if (isAppForeground == foreground) return
+        isAppForeground = foreground
+        if (_streamMode.value == StreamMode.MJPEG && mjpegCamera != null && _showLocalPreview.value) {
+            bindCamera()
+        }
+    }
+
+    private var lastDisplayRotation: Int = -1
+
+    @Suppress("DEPRECATION")
+    private fun currentDisplayRotation(ctx: Context): Int {
+        val dm = ctx.getSystemService(Context.DISPLAY_SERVICE) as? android.hardware.display.DisplayManager
+        dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.rotation?.let { return it }
+        val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        return wm?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+    }
+
+    private fun currentRtspOrientationDegrees(ctx: Context): Int {
+        return runCatching { CameraHelper.getCameraOrientation(ctx) }
+            .getOrElse {
+                when (currentDisplayRotation(ctx)) {
+                    Surface.ROTATION_0 -> 90
+                    Surface.ROTATION_90 -> 0
+                    Surface.ROTATION_180 -> 270
+                    Surface.ROTATION_270 -> 180
+                    else -> 90
+                }
+            }
+    }
+
+    fun onDisplayRotationChanged() {
+        val ctx = appContext ?: return
+        val rot = currentDisplayRotation(ctx)
+        if (rot == lastDisplayRotation) return
+        lastDisplayRotation = rot
+        Log.d("AWA", "Display rotation changed -> $rot")
+        when (_streamMode.value) {
+            StreamMode.MJPEG -> if (cameraProvider != null || _showLocalPreview.value) {
+                if (_showLocalPreview.value) _previewSurfaceEpoch.value++
+                bindCamera()
+            }
+            StreamMode.H264_RTSP -> if (rtspCamera != null) {
+                if (_showLocalPreview.value) {
+                    localPreviewPinned = true
+                    startPreviewHideTimer()
+                }
+                restartRtspCamera("display rotation changed")
+            }
+        }
+    }
+
+    fun notifyScreenTapped() {
+        if (!_isServerRunning.value) return
+        val wasShown = _showLocalPreview.value
+        localPreviewPinned = true
+        _showLocalPreview.value = true
+        startPreviewHideTimer()
+        if (_streamMode.value == StreamMode.H264_RTSP) {
+            if (rtspCamera == null) scheduleRtspCameraStart()
+        } else if (!wasShown && mjpegCamera != null) {
+            bindCamera()
+        }
+    }
+
+    private fun startPreviewHideTimer() {
+        hidePreviewRunnable?.let { mainHandler.removeCallbacks(it) }
+        val runnable = Runnable { hideLocalPreview() }
+        hidePreviewRunnable = runnable
+        mainHandler.postDelayed(runnable, previewPeekDurationMs)
+    }
+
+    private fun hideLocalPreview(restoreRtspWakeListener: Boolean = true) {
+        hidePreviewRunnable?.let { mainHandler.removeCallbacks(it) }
+        hidePreviewRunnable = null
+        val wasShown = _showLocalPreview.value
+        localPreviewPinned = false
+        _showLocalPreview.value = false
+        if (_streamMode.value == StreamMode.H264_RTSP &&
+            isRtspServerMode() &&
+            (streamEngine?.getActiveRtspClientCount() ?: 0) == 0
+        ) {
+            stopRtspCamera()
+            if (restoreRtspWakeListener && _isServerRunning.value) startRtspWakeListener()
+        } else if (wasShown && _streamMode.value == StreamMode.MJPEG && mjpegCamera != null) {
+            bindCamera()
+        }
+    }
+
+    fun attachPreviewSurface(context: Context, owner: LifecycleOwner, preview: PreviewView) {
+        appContext = context.applicationContext
+        lifecycleOwner = owner
+        previewView = preview
+        if (_streamMode.value == StreamMode.MJPEG && _isServerRunning.value && (hasActiveClient || _showLocalPreview.value)) {
+            _isPreviewActive.value = true
+            bindCamera()
+        }
+    }
+
+    fun attachRtspTextureSurface(view: View, surface: Surface, width: Int, height: Int) {
+        Log.d("AWA", "Attach Stream TextureView surface ${width}x${height}")
+        rtspPreviewView = view
+        rtspPreviewSurface = surface
+        rtspPreviewWidth = width
+        rtspPreviewHeight = height
+        applyRtspPreviewSurface()
+    }
+
+    fun updateRtspTextureSurfaceSize(width: Int, height: Int) {
+        rtspPreviewWidth = width
+        rtspPreviewHeight = height
+        streamEngine?.updatePreviewSurfaceSize(width, height)
+        whipEngine?.updatePreviewSurfaceSize(width, height)
+    }
+
+    fun detachRtspTextureSurface(surface: Surface? = null) {
+        if (surface != null && rtspPreviewSurface !== surface) return
+        val hadSurface = rtspPreviewSurface != null
+        rtspPreviewSurface = null
+        rtspPreviewView = null
+        if (hadSurface) {
+            streamEngine?.detachPreviewSurface()
+            whipEngine?.detachPreviewSurface()
+        }
+    }
+
+    private fun applyRtspPreviewSurface() {
+        val surface = rtspPreviewSurface ?: return
+        if (!surface.isValid) return
+        streamEngine?.attachPreviewSurface(surface, rtspPreviewWidth, rtspPreviewHeight)
+        whipEngine?.attachPreviewSurface(surface, rtspPreviewWidth, rtspPreviewHeight)
+    }
+
+    private fun startRtspCamera() {
+        rtspStartRunnable = null
+        val cfg = _streamConfig.value
+        val isPush = cfg.isPushMode
+        if (!_isServerRunning.value || (!isPush && !rtspWakeRequested && !localPreviewPinned) ||
+            !RootEncoderConfigMapper.isRootEncoderProtocol(cfg.protocol)
+        ) return
+        if (streamEngine != null) return
+        stopRtspWakeListener(clearRequested = false)
+        // Always stop any standalone MJPEG audio before starting muxed/RootEncoder capture
+        standaloneAudioEngine.stop()
+        val ctx = appContext ?: return
+        val s = _settings.value
+
+        val lowLat = _lowLatencyMode.value
+        val rtspFps = s.targetFps.takeIf { it > 0 } ?: 30
+        val customBitrateKbps = _rtspBitrateKbps.value
+        val targetBitrate = when {
+            customBitrateKbps > 0 -> customBitrateKbps * 1_000
+            lowLat -> lowLatencyBitrateFor(s.resolution.size, rtspFps)
+            else -> qualityBitrateFor(s.resolution.size, rtspFps)
+        }
+        val iFrameInterval = if (lowLat || cfg.videoCodec == VideoCodec.H265) 1 else 2
+        val rtspRotation = currentRtspOrientationDegrees(ctx)
+        lastDisplayRotation = currentDisplayRotation(ctx)
+
+        val wantAudio = shouldStreamAudio()
+        val effectiveConfig = if (wantAudio) validateAudioCaptureBeforeStart(showToast = true) else cfg
+
+        var createdEngine: RootEncoderStreamEngine? = null
+        val engine = RootEncoderStreamEngine(
+            context = ctx,
+            standaloneAudioEngine = standaloneAudioEngine,
+            listener = object : StreamEngineListener {
+                override fun onStateChanged(state: StreamEngineState) {
+                    mainHandler.post {
+                        if (streamEngine !== createdEngine) return@post
+                        _streamEngineState.value = state
+                    }
+                }
+
+                override fun onConnected() {
+                    mainHandler.post {
+                        if (streamEngine !== createdEngine) return@post
+                        _lastStreamError.value = null
+                        if (effectiveConfig.isPushMode) {
+                            _isPreviewActive.value = true
+                            _activeClientCount.value = 1
+                        }
+                    }
+                }
+
+                override fun onDisconnected() {
+                    mainHandler.post {
+                        if (streamEngine !== createdEngine) return@post
+                        if (effectiveConfig.isPushMode) {
+                            _isPreviewActive.value = false
+                            _activeClientCount.value = 0
+                        }
+                    }
+                }
+
+                override fun onConnectionFailed(reason: String) {
+                    mainHandler.post {
+                        if (streamEngine !== createdEngine) return@post
+                        _lastStreamError.value = reason
+                        Toast.makeText(ctx, "串流连接失败: $reason", Toast.LENGTH_SHORT).show()
+                        if (effectiveConfig.isPushMode) {
+                            _isServerRunning.value = false
+                            stopRtspCamera()
+                        }
+                    }
+                }
+
+                override fun onAuthError() {
+                    mainHandler.post {
+                        if (streamEngine !== createdEngine) return@post
+                        _lastStreamError.value = "Authentication failed"
+                        Toast.makeText(ctx, "推流鉴权失败，请检查用户名/密码", Toast.LENGTH_SHORT).show()
+                    }
+                }
+
+                override fun onClientCountChanged(count: Int) {
+                    mainHandler.post {
+                        if (streamEngine !== createdEngine) return@post
+                        cancelRtspIdleStop()
+                        rtspWakeRequested = false
+                        _activeClientCount.value = count
+                        _isPreviewActive.value = count > 0
+                        if (count > 0 && !localPreviewPinned) {
+                            _showLocalPreview.value = true
+                        } else if (count == 0 && !localPreviewPinned && isRtspServerMode()) {
+                            _showLocalPreview.value = false
+                            scheduleRtspIdleStop(createdEngine!!, RTSP_LAST_VIEWER_GRACE_MS)
+                        }
+                    }
+                }
+
+                override fun onBitrateChanged(totalBps: Long) {
+                    VideoStreamServer.setRtspBandwidthMbps(totalBps / 1_000_000f)
+                }
+
+                override fun onFpsMeasured(fps: Int) {
+                    rtspMeasuredFps = fps.toFloat()
+                    mainHandler.post {
+                        if (streamEngine === createdEngine) _liveFps.value = fps
+                    }
+                }
+
+                override fun onStatsUpdated(stats: StreamStats) {
+                    mainHandler.post {
+                        if (streamEngine === createdEngine) _streamStats.value = stats
+                    }
+                }
+
+                override fun onFirstFrameReady(camera: Camera2Base) {
+                    mainHandler.post {
+                        if (streamEngine === createdEngine && rtspCamera === camera) {
+                            restoreRtspCameraControls(camera)
+                            lockRtspFpsRange(camera, rtspFps)
+                        }
+                    }
+                }
+            }
+        )
+        createdEngine = engine
+        streamEngine = engine
+        _isCameraActive.value = true
+        rtspMeasuredFps = null
+        rtspAppliedFpsRange = null
+        rtspSupportedFpsRanges = null
+
+        val started = engine.start(
+            StreamStartRequest(
+                config = effectiveConfig,
+                video = StreamVideoParams(
+                    width = s.resolution.size.width,
+                    height = s.resolution.size.height,
+                    fps = rtspFps,
+                    bitrateBps = targetBitrate,
+                    iFrameIntervalSec = iFrameInterval,
+                    rotationDegrees = rtspRotation,
+                    lowLatency = lowLat
+                ),
+                enableAudio = wantAudio,
+                startMuted = _audioMuted.value || _audioInterrupted.value
+            )
+        )
+        rtspAudioPrepared = engine.activeAudioPrepared
+
+        if (started) {
+            StreamForegroundService.start(ctx, withMicrophone = rtspAudioPrepared)
+            if (rtspAudioPrepared) {
+                audioFocusController?.stop()
+                audioFocusController = AudioFocusController(ctx) { interrupted ->
+                    mainHandler.post {
+                        _audioInterrupted.value = interrupted
+                        applyAudioMuteState()
+                    }
+                }.also { it.start() }
+            }
+            val cam = engine.getCamera2Base()
+            if (cam != null) {
+                val flashAvailable = runCatching {
+                    cam.cameraCharacteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) ?: false
+                }.getOrDefault(false)
+                val minExposure = runCatching { cam.minExposure }.getOrDefault(0)
+                val maxExposure = runCatching { cam.maxExposure }.getOrDefault(0)
+                val currentExposure = _settings.value.exposureIndex.coerceIn(minExposure, maxExposure)
+                val zoomRange = runCatching { cam.getZoomRange() }.getOrNull()
+                val maxZoom = zoomRange?.upper ?: _settings.value.zoomMax
+                val minZoom = zoomRange?.lower ?: _settings.value.zoomMin
+                val currentZoom = _settings.value.zoom.coerceIn(minZoom, maxZoom)
+                _settings.value = _settings.value.copy(
+                    hasFlashUnit = flashAvailable,
+                    exposureRange = minExposure..maxExposure,
+                    exposureIndex = currentExposure,
+                    zoomMin = minZoom,
+                    zoomMax = maxZoom,
+                    zoom = currentZoom
+                )
+            }
+            // Recreate TextureView Surface cleanly after startStream() so GlStreamInterface
+            // never inherits a detached/stale EGL producer from the previous session!
+            if (_showLocalPreview.value) {
+                _previewSurfaceEpoch.value++
+            } else {
+                applyRtspPreviewSurface()
+            }
+            applyAudioMuteState()
+            rtspWakeRequested = false
+            Log.i("AWA", "Stream engine started: protocol=${effectiveConfig.protocol} audio=$rtspAudioPrepared")
+            if (isRtspServerMode() && !localPreviewPinned) {
+                scheduleRtspIdleStop(engine, RTSP_NO_VIEWER_TIMEOUT_MS)
+            }
+        } else {
+            Log.e("AWA", "StreamEngine start failed for ${effectiveConfig.protocol}")
+            if (streamEngine === engine) streamEngine = null
+            _isCameraActive.value = mjpegCamera != null
+            rtspStoppedAtMs = System.currentTimeMillis()
+            rtspWakeRequested = false
+            if (isRtspServerMode()) {
+                startRtspWakeListener()
+            } else {
+                _isServerRunning.value = false
+            }
+        }
+    }
+
+    /** Apply saved controls after RootEncoder has produced its first camera frame. */
+    private fun restoreRtspCameraControls(camera: Camera2Base) {
+        if (rtspCamera !== camera) return
+
+        val settings = _settings.value
+        val exposure = settings.exposureIndex.coerceIn(
+            camera.minExposure,
+            camera.maxExposure
+        )
+        camera.exposure = exposure
+
+        val zoomRange = runCatching { camera.getZoomRange() }.getOrNull()
+        if (settings.isFlashEnabled && settings.lensFacing == CameraSelector.LENS_FACING_BACK) {
+            runCatching { camera.enableLantern() }
+                .onFailure { Log.w("AWA", "RTSP restore lantern failed", it) }
+        }
+        val minZoom = zoomRange?.lower ?: settings.zoomMin
+        val maxZoom = zoomRange?.upper ?: settings.zoomMax
+        val zoom = settings.zoom.coerceIn(minZoom, maxZoom)
+        _settings.value = settings.copy(
+            exposureIndex = exposure,
+            zoomMin = minZoom,
+            zoomMax = maxZoom,
+            zoom = zoom
+        )
+        runCatching { camera.setZoom(zoom) }
+            .onFailure { Log.e("AWA", "RTSP zoom restore failed", it) }
+
+        if (settings.focusMode == FocusMode.MANUAL) {
+            applyManualFocus(settings.focusDistance)
+        } else {
+            val restored = runCatching { camera.enableAutoFocus() }
+                .getOrElse {
+                    Log.e("AWA", "RTSP autofocus restore failed", it)
+                    false
+                }
+            if (!restored) Log.w("AWA", "RTSP autofocus restore was not accepted")
+        }
+        Log.d(
+            "AWA",
+            "RTSP controls restored after first frame: exposure=$exposure, zoom=$zoom, focus=${settings.focusMode}"
+        )
+    }
+
+    /**
+     * Pin the AE target frame rate instead of letting the HAL choose inside it.
+     *
+     * RootEncoder's own adaptFpsRange() picks the advertised range that merely
+     * *contains* the requested rate and scores candidates by distance, so a
+     * 60 fps request can land on a "30-60" range that the camera then runs at
+     * 50 under 50 Hz lighting. Setting CONTROL_AE_TARGET_FPS_RANGE to an exact
+     * [60, 60] removes that freedom. If the sensor has no exact range the
+     * widest containing range is used, and the result is reported through
+     * /stats so a shortfall can be attributed rather than guessed at.
+     */
+    private fun lockRtspFpsRange(camera: Camera2Base, targetFps: Int) {
+        if (rtspCamera !== camera) return
+        val size = _settings.value.resolution.size
+        val facing = runCatching { camera.cameraFacing }.getOrNull()
+        val supported = runCatching { camera.getSupportedFps(size, facing) }
+            .getOrNull()
+            .orEmpty()
+        rtspSupportedFpsRanges = supported
+            .joinToString(" ") { "${it.lower}-${it.upper}" }
+            .ifEmpty { null }
+        if (supported.isEmpty()) {
+            Log.w("AWA", "RTSP: camera advertises no fps ranges; leaving the request alone")
+            return
+        }
+
+        val exact = supported.firstOrNull { it.lower == targetFps && it.upper == targetFps }
+        val chosen = exact
+            ?: supported.filter { it.lower <= targetFps && it.upper >= targetFps }
+                .maxByOrNull { it.upper }
+        if (chosen == null) {
+            Log.w("AWA", "RTSP: no advertised range covers $targetFps fps; leaving the request alone")
+            return
+        }
+        if (exact == null) {
+            Log.i("AWA", "RTSP: sensor has no exact $targetFps fps range; using $chosen")
+        }
+
+        val manager = rtspCameraManager(camera) ?: run {
+            Log.w("AWA", "RTSP: Camera2ApiManager unreachable; RootEncoder keeps the range")
+            return
+        }
+        val applied = runCatching {
+            manager.setCustomRequest { builder ->
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosen)
+                rtspAppliedFpsRange = "[${chosen.lower}, ${chosen.upper}]"
+            }
+        }.getOrElse {
+            Log.e("AWA", "RTSP: applying AE range $chosen failed", it)
+            false
+        }
+        Log.i("AWA", "RTSP: AE target range $chosen applied=$applied")
+    }
+
+    /** Camera2Base keeps its Camera2ApiManager private and exposes no getter. */
+    private fun rtspCameraManager(camera: Camera2Base): Camera2ApiManager? {
+        if (!cameraManagerFieldLookedUp) {
+            cameraManagerFieldLookedUp = true
+            var type: Class<*>? = camera.javaClass
+            while (type != null && cameraManagerField == null) {
+                cameraManagerField = runCatching { type.getDeclaredField("cameraManager") }
+                    .getOrNull()
+                    ?.apply { isAccessible = true }
+                type = type.superclass
+            }
+        }
+        return runCatching { cameraManagerField?.get(camera) as? Camera2ApiManager }
+            .getOrNull()
+    }
+
+    private fun startRtspWakeListener() {
+        if (!_isServerRunning.value || !isRtspServerMode() ||
+            streamEngine != null || rtspWakeRequested || rtspWakeServerSocket != null
+        ) return
+
+        val socket = try {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(rtspPort))
+            }
+        } catch (e: Exception) {
+            Log.w("AWA", "RTSP wake listener bind failed; retrying", e)
+            if (rtspWakeRetryRunnable == null) {
+                val retry = Runnable {
+                    rtspWakeRetryRunnable = null
+                    startRtspWakeListener()
+                }
+                rtspWakeRetryRunnable = retry
+                mainHandler.postDelayed(retry, RTSP_CAMERA_RESTART_DELAY_MS)
+            }
+            return
+        }
+
+        rtspWakeServerSocket = socket
+        val thread = Thread({
+            try {
+                socket.accept().use { /* AWC retries after this wake-up connection. */ }
+                mainHandler.post {
+                    if (rtspWakeServerSocket !== socket) return@post
+                    stopRtspWakeListener(clearRequested = false)
+                    if (_isServerRunning.value && _streamMode.value == StreamMode.H264_RTSP) {
+                        rtspWakeRequested = true
+                        Log.d("AWA", "RTSP client detected; starting camera")
+                        scheduleRtspCameraStart()
+                    }
+                }
+            } catch (e: SocketException) {
+                if (!socket.isClosed) Log.e("AWA", "RTSP wake listener failed", e)
+            } catch (e: Exception) {
+                Log.e("AWA", "RTSP wake listener failed", e)
+                mainHandler.post {
+                    if (rtspWakeServerSocket === socket) {
+                        stopRtspWakeListener()
+                        startRtspWakeListener()
+                    }
+                }
+            }
+        }, "AWA-RTSP-Wake").apply {
+            isDaemon = true
+            start()
+        }
+        rtspWakeThread = thread
+    }
+
+    private fun stopRtspWakeListener(clearRequested: Boolean = true) {
+        rtspWakeRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        rtspWakeRetryRunnable = null
+        val socket = rtspWakeServerSocket
+        rtspWakeServerSocket = null
+        rtspWakeThread = null
+        runCatching { socket?.close() }
+        if (clearRequested) rtspWakeRequested = false
+    }
+
+    private fun cancelRtspIdleStop() {
+        rtspIdleStopRunnable?.let { mainHandler.removeCallbacks(it) }
+        rtspIdleStopRunnable = null
+    }
+
+    private fun scheduleRtspIdleStop(
+        engine: RootEncoderStreamEngine,
+        delayMs: Long
+    ) {
+        cancelRtspIdleStop()
+        val idleStop = Runnable {
+            rtspIdleStopRunnable = null
+            if (streamEngine !== engine || engine.getActiveRtspClientCount() > 0 || localPreviewPinned ||
+                !_isServerRunning.value || !isRtspServerMode()
+            ) return@Runnable
+
+            Log.d("AWA", "No RTSP viewers; releasing camera and waiting for the next connection")
+            stopRtspCamera()
+            startRtspWakeListener()
+        }
+        rtspIdleStopRunnable = idleStop
+        mainHandler.postDelayed(idleStop, delayMs)
+    }
+
+    private fun scheduleRtspCameraStart() {
+        val cfg = _streamConfig.value
+        if (!_isServerRunning.value || (!cfg.isPushMode && !rtspWakeRequested && !localPreviewPinned) ||
+            !RootEncoderConfigMapper.isRootEncoderProtocol(cfg.protocol)
+        ) return
+        if (streamEngine != null) return
+        rtspStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        val start = Runnable {
+            rtspStartRunnable = null
+            val currentCfg = _streamConfig.value
+            if (_isServerRunning.value &&
+                (currentCfg.isPushMode || rtspWakeRequested || localPreviewPinned) &&
+                RootEncoderConfigMapper.isRootEncoderProtocol(currentCfg.protocol) &&
+                streamEngine == null
+            ) {
+                startRtspCamera()
+            }
+        }
+        rtspStartRunnable = start
+        val elapsedSinceStop = System.currentTimeMillis() - rtspStoppedAtMs
+        val delayMs = (RTSP_CAMERA_RESTART_DELAY_MS - elapsedSinceStop).coerceAtLeast(0L)
+        mainHandler.postDelayed(start, delayMs)
+    }
+
+    private fun stopRtspCamera() {
+        VideoStreamServer.setRtspBandwidthMbps(null)
+        rtspStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        rtspStartRunnable = null
+        cancelRtspIdleStop()
+        audioFocusController?.stop()
+        audioFocusController = null
+        _audioInterrupted.value = false
+        rtspAudioPrepared = false
+        val engine = streamEngine
+        streamEngine = null
+        _streamEngineState.value = StreamEngineState.IDLE
+        _isCameraActive.value = mjpegCamera != null
+        _activeClientCount.value = jpegViewerCount.get()
+        if (mjpegCamera == null) _liveFps.value = 0
+        if (engine != null) {
+            runCatching { engine.stop() }
+                .onFailure { Log.e("AWA", "StreamEngine stop failed", it) }
+            rtspStoppedAtMs = System.currentTimeMillis()
+            appContext?.let { ctx ->
+                if (_backgroundStreamingEnabled.value && _isServerRunning.value) {
+                    StreamForegroundService.start(ctx, withMicrophone = shouldStreamAudio(), isStreaming = false)
+                } else {
+                    StreamForegroundService.stop(ctx)
+                }
+            }
+        }
+        _isPreviewActive.value = false
+    }
+
+    private fun restartRtspCamera(reason: String) {
+        if (rtspCamera == null) return
+        Log.d("AWA", "Restarting RTSP camera — reason: $reason")
+        if (_showLocalPreview.value) {
+            localPreviewPinned = true
+            startPreviewHideTimer()
+        }
+        stopRtspCamera()
+        rtspWakeRequested = true
+        scheduleRtspCameraStart()
+    }
+
+    // --- MJPEG (CameraX) pipeline ---
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun bindCamera() {
+        val ctx = appContext ?: return
+        val preview = previewView
+        val generation = ++mjpegBindGeneration
+        val s = _settings.value
+        val bindOwner = if (_backgroundStreamingEnabled.value) backgroundLifecycleOwner else (lifecycleOwner ?: backgroundLifecycleOwner)
+
+        val providerFuture = ProcessCameraProvider.getInstance(ctx)
+        providerFuture.addListener({
+            if (generation != mjpegBindGeneration || !_isServerRunning.value || (!hasActiveClient && !_showLocalPreview.value) || _streamMode.value != StreamMode.MJPEG) {
+                return@addListener
+            }
+            val provider = providerFuture.get()
+            cameraProvider = provider
+            backgroundLifecycleOwner.setActive(true)
+
+            val cameraSelector = CameraSelector.Builder()
+                .requireLensFacing(s.lensFacing)
+                .build()
+
+            val activeRes = s.resolution
+            lastReportedSize = null
+            nextFrameDeadlineNs = 0L
+            limiterCap = -1
+            sourceFrames = 0
+            analyzerFrames = 0
+            analyzerBusyNs = 0L
+            analyzerWindowStart = System.nanoTime()
+            measuredSourceFps = null
+            measuredMjpegFps = null
+            measuredEncodeMs = null
+            // A MediaCodec JPEG encoder is bound to one frame size, and a
+            // previous failure must not stop us retrying at a new resolution.
+            releaseHardwareJpeg()
+            _settings.value = _settings.value.copy(activeSize = null)
+
+            // Selector for ImageAnalysis (the stream that is sent to the PC)
+            val resSelector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(
+                    AspectRatioStrategy(activeRes.aspectRatio, AspectRatioStrategy.FALLBACK_RULE_AUTO)
+                )
+                .setResolutionStrategy(
+                    ResolutionStrategy(activeRes.size, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                )
+                .build()
+
+            // Only attach the Preview use case when local preview is visible and app is foreground;
+            // otherwise CameraX runs headless with ImageAnalysis only, saving GPU/CPU.
+            val displayRotation = currentDisplayRotation(ctx)
+            lastDisplayRotation = displayRotation
+            val attachPreview = _showLocalPreview.value && isAppForeground && preview != null
+            val previewUseCase = if (attachPreview) {
+                Preview.Builder()
+                    .setTargetRotation(displayRotation)
+                    .build().also {
+                        it.setSurfaceProvider(preview!!.surfaceProvider)
+                    }
+            } else null
+
+            val executor = cameraExecutor ?: Executors.newSingleThreadExecutor().also { cameraExecutor = it }
+
+            val analysisBuilder = ImageAnalysis.Builder()
+                .setTargetRotation(displayRotation)
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setResolutionSelector(resSelector)
+
+            // The rate cap is enforced in the analyzer below rather than through
+            // ImageAnalysis.Builder: CameraX 1.4 has no setTargetFrameRate(), and
+            // throttling there would still run the camera at full speed. Dropping
+            // frames before the NV21 conversion and JPEG encode is what actually
+            // saves CPU, heat and bandwidth.
+            //
+            // Gating can only lower the rate, though. Above 30 fps the sensor
+            // itself has to be asked to run faster, otherwise it stays on its
+            // 30 fps default and "60 fps" just means "forward all 30". CameraX
+            // exposes no direct API for that, so set the Camera2 AE range.
+            if (s.targetFps > 30 && !fpsRangeUnsupported) {
+                // Only ask for a rate the camera actually advertises: an
+                // unsupported AE range can leave the session running while
+                // delivering nothing at all.
+                val advertised = runCatching {
+                    cameraSelector.filter(provider.getAvailableCameraInfos())
+                        .firstOrNull()
+                        ?.let { Camera2CameraInfo.from(it) }
+                        ?.getCameraCharacteristic(
+                            CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
+                        )
+                }.getOrNull()
+                val fastest = advertised?.maxByOrNull { it.upper }
+                if (fastest != null && fastest.upper >= s.targetFps) {
+                    try {
+                        Camera2Interop.Extender(analysisBuilder).setCaptureRequestOption(
+                            CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                            Range(fastest.upper, fastest.upper),
+                        )
+                    } catch (e: Exception) {
+                        Log.w("AWA", "Could not request ${s.targetFps} fps from the camera", e)
+                    }
+                } else {
+                    Log.i(
+                        "AWA",
+                        "Camera tops out at ${fastest?.upper ?: 30} fps; ${s.targetFps} fps is capped there"
+                    )
+                }
+            }
+
+            val imageAnalysis = analysisBuilder
+                .build()
+                .also {
+                    it.setAnalyzer(executor) { imageProxy ->
+                        val frameStart = System.nanoTime()
+                        // Counted before the limiter, so this is the rate frames
+                        // actually arrive at, not the rate we choose to keep.
+                        sourceFrames++
+
+                        if (!allowFrame(frameStart)) {
+                            imageProxy.close()
+                            return@setAnalyzer
+                        }
+
+                        try {
+                            val width = imageProxy.width
+                            val height = imageProxy.height
+                            val fix = effectiveStretchFix()
+                            val nv21 = if (kotlin.math.abs(fix - 1f) > 0.01f) {
+                                imageProxyToNv21Corrected(imageProxy, fix)
+                            } else {
+                                imageProxyToNv21(imageProxy)
+                            }
+
+                            if (jpegViewerCount.get() > 0) {
+                                try {
+                                    val jpegQuality = _settings.value.jpegQuality
+                                    val rot = imageProxy.imageInfo.rotationDegrees
+                                    val (encNv21, encW, encH) = if (rot != 0) {
+                                        rotateNv21(nv21, width, height, rot)
+                                    } else {
+                                        Triple(nv21, width, height)
+                                    }
+                                    val jpegBytes = encodeJpeg(encNv21, encW, encH, jpegQuality)
+                                    if (jpegBytes != null) {
+                                        lastJpegBytes = jpegBytes.size
+                                        currentFrame = jpegBytes
+                                        VideoStreamServer.latestFrame = jpegBytes
+                                        VideoStreamServer.notifyFrameAvailable()
+                                    }
+                                } catch (e: Exception) {
+                                    Log.e("AWA", "JPEG compression failed", e)
+                                }
+                            }
+                        } catch (e: Exception) {
+                            Log.e("AWA", "Analyzer callback failed", e)
+                        } finally {
+                            val fw = imageProxy.width
+                            val fh = imageProxy.height
+                            imageProxy.close()
+                            val nowNs = System.nanoTime()
+                            if (lastReportedSize?.let { it.width != fw || it.height != fh } != false) {
+                                val real = Size(fw, fh)
+                                lastReportedSize = real
+                                mainHandler.post { _settings.value = _settings.value.copy(activeSize = real) }
+                            }
+                            analyzerFrames++
+                            analyzerBusyNs += nowNs - frameStart
+                            if (nowNs - analyzerWindowStart >= 2_000_000_000L) {
+                                val secs = (nowNs - analyzerWindowStart) / 1e9
+                                measuredMjpegFps = (analyzerFrames / secs).toFloat()
+                                measuredSourceFps = (sourceFrames / secs).toFloat()
+                                measuredEncodeMs =
+                                    (analyzerBusyNs.toFloat() / analyzerFrames / 1_000_000f)
+                                VideoStreamServer.setMobileFps(measuredMjpegFps)
+                                val fpsRounded = measuredMjpegFps?.let { kotlin.math.round(it).toInt() } ?: 0
+                                mainHandler.post { _liveFps.value = fpsRounded }
+                                Log.d(
+                                    "AWA",
+                                    "Analyzer in: ${"%.1f".format(sourceFrames / secs)} fps, " +
+                                            "kept ${"%.1f".format(analyzerFrames / secs)} fps, " +
+                                            "busy ${analyzerBusyNs / analyzerFrames / 1_000_000} ms/frame, " +
+                                            "${lastJpegBytes / 1024} KB/frame, size=${fw}x${fh}"
+                                )
+                                analyzerFrames = 0
+                                sourceFrames = 0
+                                analyzerBusyNs = 0L
+                                analyzerWindowStart = nowNs
+                            }
+                        }
+                    }
+                }
+
+            provider.unbindAll()
+            val camera = try {
+                if (previewUseCase != null) {
+                    provider.bindToLifecycle(bindOwner, cameraSelector, previewUseCase, imageAnalysis)
+                } else {
+                    provider.bindToLifecycle(bindOwner, cameraSelector, imageAnalysis)
+                }
+            } catch (e: Exception) {
+                // The selected resolution may not support the requested rate at
+                // all (e.g. 1080p on a 720p60 sensor). Rebind without the hint
+                // rather than leaving the user with a dead camera.
+                if (fpsRangeUnsupported || s.targetFps <= 30) throw e
+                fpsRangeUnsupported = true
+                Log.w(
+                    "AWA",
+                    "Camera refused ${s.targetFps} fps at ${activeRes.label}; rebinding at its default rate",
+                    e
+                )
+                null
+            }
+            if (camera == null) {
+                bindCamera()
+                return@addListener
+            }
+            mjpegCamera = camera
+            _isCameraActive.value = true
+            StreamForegroundService.start(ctx, withMicrophone = false)
+            Log.d(
+                "AWA",
+                "Requested ${activeRes.label} | preview=${previewUseCase?.resolutionInfo?.resolution} " +
+                        "analysis=${imageAnalysis.resolutionInfo?.resolution}"
+            )
+            val exposureState = camera.cameraInfo.exposureState
+            val exposureRange = exposureState.exposureCompensationRange.lower..
+                exposureState.exposureCompensationRange.upper
+            val settingsToRestore = _settings.value
+            val exposureToRestore = settingsToRestore.exposureIndex.coerceIn(
+                exposureRange.first,
+                exposureRange.last
+            )
+            _settings.value = settingsToRestore.copy(
+                exposureRange = exposureRange,
+                exposureIndex = exposureToRestore
+            )
+            if (exposureToRestore != exposureState.exposureCompensationIndex) {
+                camera.cameraControl.setExposureCompensationIndex(exposureToRestore)
+            }
+            _settings.value = _settings.value.copy(
+                hasFlashUnit = camera.cameraInfo.hasFlashUnit()  // add this field to CameraSettings
+            )
+
+            // Refresh zoom range for the bound camera and re-apply stored zoom
+            val zoomState = camera.cameraInfo.zoomState.value
+            val maxZoom = zoomState?.maxZoomRatio ?: _settings.value.zoomMax
+            val minZoom = zoomState?.minZoomRatio ?: _settings.value.zoomMin
+            val currentZoom = _settings.value.zoom.coerceIn(minZoom, maxZoom)
+            _settings.value = _settings.value.copy(zoomMin = minZoom, zoomMax = maxZoom, zoom = currentZoom)
+            if (currentZoom != 1f) {
+                runCatching { camera.cameraControl.setZoomRatio(currentZoom) }
+                    .onFailure { Log.e("AWA", "MJPEG zoom reapply failed", it) }
+            }
+            if (_settings.value.focusMode == FocusMode.MANUAL) {
+                applyManualFocus(_settings.value.focusDistance)
+            } else {
+                cancelFocusAndMetering()
+            }
+        }, ContextCompat.getMainExecutor(ctx))
+    }
+
+    private fun unbindCamera() {
+        mjpegBindGeneration++
+        backgroundLifecycleOwner.setActive(false)
+        cameraProvider?.unbindAll()
+        cameraExecutor?.shutdown()
+        cameraExecutor = null
+        cameraProvider = null
+        currentFrame = null
+        mjpegCamera = null
+        _isCameraActive.value = rtspCamera != null
+        if (rtspCamera == null) _liveFps.value = 0
+        releaseHardwareJpeg()
+        VideoStreamServer.latestFrame = null
+        appContext?.let { ctx ->
+            if (_backgroundStreamingEnabled.value && _isServerRunning.value) {
+                StreamForegroundService.start(ctx, withMicrophone = shouldStreamAudio(), isStreaming = false)
+            } else {
+                StreamForegroundService.stop(ctx)
+            }
+        }
+    }
+
+    private fun releaseHardwareJpeg() {
+        hardwareJpeg?.release()
+        hardwareJpeg = null
+        hardwareJpegUnsupported = false
+    }
+
+    /**
+     * Deadline-accumulator rate limiter, the same scheme the desktop client uses.
+     *
+     * Comparing against the previous accepted frame (`now - last < interval`)
+     * looks correct but quantises hard: when the camera delivers frames at
+     * exactly the cap, jitter makes the measured interval a little short on
+     * roughly every other frame, so half the frames are thrown away. 60 fps
+     * turns into ~30, and 43.6 fps in practice. Advancing a deadline by exactly
+     * one interval per accepted frame averages the jitter out instead.
+     */
+    private fun allowFrame(nowNs: Long): Boolean {
+        val cap = _settings.value.targetFps
+        if (cap != limiterCap) {
+            limiterCap = cap
+            nextFrameDeadlineNs = 0L
+        }
+        if (cap <= 0) return true
+
+        val interval = 1_000_000_000L / cap
+        val deadline = nextFrameDeadlineNs
+        if (deadline == 0L) {
+            nextFrameDeadlineNs = nowNs + interval
+            return true
+        }
+        if (nowNs < deadline) return false
+        // More than a whole interval late (stall, rebind, GC pause): resync
+        // rather than trying to catch up with a burst of frames.
+        nextFrameDeadlineNs =
+            if (nowNs - deadline > interval) nowNs + interval else deadline + interval
+        return true
+    }
+
+    /**
+     * Encodes one NV21 frame as JPEG, preferring the SoC's JPEG block.
+     *
+     * The software path costs ~19 ms for 720p and ~44 ms for 1080p, which is
+     * what limited MJPEG to ~52 and ~22 fps; the hardware path does the same
+     * work in a couple of milliseconds. If the device has no usable encoder, or
+     * it fails at any point, this falls back to the software path permanently
+     * for the current binding so behaviour never regresses.
+     */
+    private fun encodeJpeg(nv21: ByteArray, width: Int, height: Int, quality: Int): ByteArray? {
+        // A MediaCodec encoder is built for one frame size. Rebinding at a
+        // different resolution must not reuse the old one: its input size check
+        // would reject every frame and silently disable the hardware path.
+        val current = hardwareJpeg
+        if (current != null && !current.matches(width, height)) {
+            current.release()
+            hardwareJpeg = null
+            hardwareJpegUnsupported = false
+        }
+
+        if (hardwareJpeg == null && !hardwareJpegUnsupported) {
+            hardwareJpeg = HardwareJpegEncoder.create(width, height, quality)
+            if (hardwareJpeg == null) hardwareJpegUnsupported = true
+        }
+
+        val hardware = hardwareJpeg
+        if (hardware != null) {
+            val encoded = hardware.encode(nv21, quality)
+            if (encoded != null) {
+                usingHardwareJpeg = true
+                return encoded
+            }
+            if (!hardware.usable) {
+                // The codec itself is gone (bad size, configure failure, or a
+                // run of misses): stop trying and stay on software.
+                Log.i("AWA", "Hardware JPEG encoder failed; back to software")
+                hardwareJpeg = null
+                hardwareJpegUnsupported = true
+            } else {
+                // One missed frame is scheduling noise, not a broken encoder.
+                // Encoding this frame in software and trying hardware again on
+                // the next one keeps the fast path alive; disabling it here is
+                // what used to turn a single hiccup into ~19 ms per frame.
+                Log.d(
+                    "AWA",
+                    "Hardware JPEG missed this frame (${HardwareJpegEncoder.lastFailure}); " +
+                            "encoding it in software"
+                )
+            }
+        }
+
+        usingHardwareJpeg = false
+        val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
+        // Reuse one stream: reset() keeps the grown buffer, so a steady
+        // 40-60 fps no longer re-allocates and re-copies the whole JPEG.
+        val out = jpegStream ?: ByteArrayOutputStream(width * height / 4).also { jpegStream = it }
+        out.reset()
+        yuvImage.compressToJpeg(Rect(0, 0, width, height), quality, out)
+        return out.toByteArray()
+    }
+
+    private fun rotateNv21(nv21: ByteArray, w: Int, h: Int, degrees: Int): Triple<ByteArray, Int, Int> {
+        val norm = ((degrees % 360) + 360) % 360
+        if (norm == 0) return Triple(nv21, w, h)
+        val out = ByteArray(nv21.size)
+        val ySize = w * h
+        return when (norm) {
+            90 -> {
+                var idx = 0
+                for (x in 0 until w) {
+                    for (y in h - 1 downTo 0) {
+                        out[idx++] = nv21[y * w + x]
+                    }
+                }
+                val uvH = h / 2
+                val uvW = w / 2
+                var uvIdx = ySize
+                for (x in 0 until uvW) {
+                    for (y in uvH - 1 downTo 0) {
+                        val src = ySize + y * w + x * 2
+                        out[uvIdx++] = nv21[src]
+                        out[uvIdx++] = nv21[src + 1]
+                    }
+                }
+                Triple(out, h, w)
+            }
+            270 -> {
+                var idx = 0
+                for (x in w - 1 downTo 0) {
+                    for (y in 0 until h) {
+                        out[idx++] = nv21[y * w + x]
+                    }
+                }
+                val uvH = h / 2
+                val uvW = w / 2
+                var uvIdx = ySize
+                for (x in uvW - 1 downTo 0) {
+                    for (y in 0 until uvH) {
+                        val src = ySize + y * w + x * 2
+                        out[uvIdx++] = nv21[src]
+                        out[uvIdx++] = nv21[src + 1]
+                    }
+                }
+                Triple(out, h, w)
+            }
+            180 -> {
+                for (i in 0 until ySize) {
+                    out[ySize - 1 - i] = nv21[i]
+                }
+                val uvCount = (w * h) / 4
+                for (i in 0 until uvCount) {
+                    val src = ySize + i * 2
+                    val dst = ySize + (uvCount - 1 - i) * 2
+                    out[dst] = nv21[src]
+                    out[dst + 1] = nv21[src + 1]
+                }
+                Triple(out, w, h)
+            }
+            else -> Triple(nv21, w, h)
+        }
+    }
+
+    private fun imageProxyToNv21(image: androidx.camera.core.ImageProxy): ByteArray {
+        val width = image.width
+        val height = image.height
+        val ySize = width * height
+        val uvSize = width * height / 2
+        // Reused across frames; see nv21Scratch. A buffer left over from a larger
+        // resolution is fine - every consumer reads only the first
+        // width*height*3/2 bytes.
+        val needed = ySize + uvSize
+        val nv21 = if (nv21Scratch.size >= needed) {
+            nv21Scratch
+        } else {
+            ByteArray(needed).also { nv21Scratch = it }
+        }
+
+        val yBuffer = image.planes[0].buffer
+        val uBuffer = image.planes[1].buffer
+        val vBuffer = image.planes[2].buffer
+
+        val yRowStride = image.planes[0].rowStride
+        val uvRowStride = image.planes[1].rowStride
+        val uvPixelStride = image.planes[1].pixelStride
+
+        var outputOffset = 0
+        if (yRowStride == width) {
+            yBuffer.get(nv21, 0, ySize)
+            outputOffset = ySize
+        } else {
+            var yOffset = 0
+            for (i in 0 until height) {
+                yBuffer.position(yOffset)
+                yBuffer.get(nv21, outputOffset, width)
+                outputOffset += width
+                yOffset += yRowStride
+            }
+        }
+
+        val uvHeight = height / 2
+        val uvWidth = width / 2
+
+        // The old loop called ByteBuffer.get() twice per chroma sample, i.e.
+        // ~460k virtual calls for a single 720p frame (~2M at 1080p). Reading
+        // each row in one bulk copy and then interleaving inside a plain
+        // ByteArray is several times cheaper and allocates nothing per frame.
+        val rowBytes = uvWidth * uvPixelStride
+        val uRowStride = image.planes[1].rowStride
+        val vRowStride = image.planes[2].rowStride
+        val uLimit = uBuffer.limit()
+        val vLimit = vBuffer.limit()
+
+        // Anything unexpected about the layout falls back to the slow but
+        // always-correct per-sample read.
+        val fastUv = uvPixelStride in 1..2 &&
+                uRowStride >= rowBytes && vRowStride >= rowBytes &&
+                (uvHeight - 1) * uRowStride + rowBytes <= uLimit &&
+                (uvHeight - 1) * vRowStride + rowBytes <= vLimit
+
+        if (!fastUv) {
+            for (row in 0 until uvHeight) {
+                for (col in 0 until uvWidth) {
+                    val uvIndex = row * uvRowStride + col * uvPixelStride
+                    nv21[outputOffset++] = vBuffer.get(uvIndex)
+                    nv21[outputOffset++] = uBuffer.get(uvIndex)
+                }
+            }
+            return nv21
+        }
+
+        if (uvScratchU.size < rowBytes) uvScratchU = ByteArray(rowBytes)
+        if (uvScratchV.size < rowBytes) uvScratchV = ByteArray(rowBytes)
+        val uRow = uvScratchU
+        val vRow = uvScratchV
+
+        for (row in 0 until uvHeight) {
+            uBuffer.position(row * uRowStride)
+            uBuffer.get(uRow, 0, rowBytes)
+            vBuffer.position(row * vRowStride)
+            vBuffer.get(vRow, 0, rowBytes)
+            if (uvPixelStride == 1) {
+                // Planar (I420): the two rows are already contiguous.
+                for (col in 0 until uvWidth) {
+                    nv21[outputOffset++] = vRow[col]
+                    nv21[outputOffset++] = uRow[col]
+                }
+            } else {
+                // Semi-planar: step over the interleaved samples.
+                var i = 0
+                for (col in 0 until uvWidth) {
+                    nv21[outputOffset++] = vRow[i]
+                    nv21[outputOffset++] = uRow[i]
+                    i += uvPixelStride
+                }
+            }
+        }
+
+        return nv21
+    }
+
+    /**
+     * Same as imageProxyToNv21, but corrects a stretched frame by zooming in on the centre
+     * and resampling (nearest neighbour) back to the original size.
+     * fix > 1: frame looks too wide  -> crop rows (zoom vertically)
+     * fix < 1: frame looks too narrow -> crop columns (zoom horizontally)
+     */
+    private fun imageProxyToNv21Corrected(image: androidx.camera.core.ImageProxy, fix: Float): ByteArray {
+        val width = image.width
+        val height = image.height
+        val ySize = width * height
+        val needed = ySize + width * height / 2
+        val nv21 = if (correctedScratch.size >= needed) {
+            correctedScratch
+        } else {
+            ByteArray(needed).also { correctedScratch = it }
+        }
+
+        val yBuffer = image.planes[0].buffer
+        val uBuffer = image.planes[1].buffer
+        val vBuffer = image.planes[2].buffer
+        val yRowStride = image.planes[0].rowStride
+        val uvRowStride = image.planes[1].rowStride
+        val uvPixelStride = image.planes[1].pixelStride
+
+        val rowZoom = maxOf(1f, fix)
+        val colZoom = maxOf(1f, 1f / fix)
+        val cropH = height / rowZoom
+        val cropTop = (height - cropH) / 2f
+        val cropW = width / colZoom
+        val cropLeft = (width - cropW) / 2f
+
+        // All four of these used to be allocated per frame, on a path that runs
+        // at 30 fps. They depend only on the frame size, which the encoder's
+        // matches() check already pins.
+        if (correctedSrcX.size != width) correctedSrcX = IntArray(width)
+        val srcX = correctedSrcX
+        for (x in 0 until width) {
+            srcX[x] = (cropLeft + (x + 0.5f) * cropW / width).toInt().coerceIn(0, width - 1)
+        }
+        if (correctedRowBuf.size < width) correctedRowBuf = ByteArray(width)
+        val rowBuf = correctedRowBuf
+        var out = 0
+        for (y in 0 until height) {
+            val srcY = (cropTop + (y + 0.5f) * cropH / height).toInt().coerceIn(0, height - 1)
+            yBuffer.position(srcY * yRowStride)
+            yBuffer.get(rowBuf, 0, width)
+            if (colZoom == 1f) {
+                System.arraycopy(rowBuf, 0, nv21, out, width)
+                out += width
+            } else {
+                for (x in 0 until width) nv21[out++] = rowBuf[srcX[x]]
+            }
+        }
+
+        val uvHeight = height / 2
+        val uvWidth = width / 2
+        if (correctedSrcUx.size != uvWidth) correctedSrcUx = IntArray(uvWidth)
+        val srcUx = correctedSrcUx
+        for (x in 0 until uvWidth) {
+            srcUx[x] = ((cropLeft / 2f) + (x + 0.5f) * (cropW / 2f) / uvWidth)
+                .toInt()
+                .coerceIn(0, uvWidth - 1)
+        }
+        for (row in 0 until uvHeight) {
+            val srcRow = ((cropTop / 2f) + (row + 0.5f) * (cropH / 2f) / uvHeight).toInt().coerceIn(0, uvHeight - 1)
+            val rowBase = srcRow * uvRowStride
+            for (col in 0 until uvWidth) {
+                val idx = rowBase + srcUx[col] * uvPixelStride
+                nv21[out++] = vBuffer.get(idx)
+                nv21[out++] = uBuffer.get(idx)
+            }
+        }
+        return nv21
+    }
+
+    // --- Focus ---
+
+    fun toggleFocusMode() {
+        val newMode = if (_settings.value.focusMode == FocusMode.AUTO) FocusMode.MANUAL else FocusMode.AUTO
+        _settings.value = _settings.value.copy(focusMode = newMode)
+        if (newMode == FocusMode.MANUAL) {
+            applyManualFocus(_settings.value.focusDistance)
+        } else {
+            cancelFocusAndMetering()
+        }
+    }
+
+    fun setFocusDistance(distance: Float) {
+        val clamped = distance.coerceIn(0f, 1f)
+        _settings.value = _settings.value.copy(focusMode = FocusMode.MANUAL, focusDistance = clamped)
+        applyManualFocus(clamped)
+    }
+
+    fun setAutoFocus() {
+        _settings.value = _settings.value.copy(focusMode = FocusMode.AUTO)
+        cancelFocusAndMetering()
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun applyManualFocus(dist: Float) {
+        Log.d("AWA","$dist")
+        val distance = 1f - dist
+        if (_streamMode.value == StreamMode.MJPEG) {
+            val currentCamera = mjpegCamera ?: return
+            val camera2Info = Camera2CameraInfo.from(currentCamera.cameraInfo)
+            val minFocusDistance = camera2Info.getCameraCharacteristic(
+                CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE
+            ) ?: 0f
+
+            if (minFocusDistance == 0f) return
+
+            val focusDiopters = distance * minFocusDistance
+            val camera2Control = Camera2CameraControl.from(currentCamera.cameraControl)
+            val options = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focusDiopters)
+                .build()
+
+            camera2Control.setCaptureRequestOptions(options)
+        } else {
+            val currentCamera = rtspCamera ?: return
+            val minFocusDistance = currentCamera.cameraCharacteristics.get(
+                CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE
+            ) ?: 0f
+
+            if (minFocusDistance == 0f) return
+
+            if (currentCamera.isAutoFocusEnabled) {
+                currentCamera.disableAutoFocus()
+            }
+            Log.d("AWA", "AutoFocus state: ${currentCamera.isAutoFocusEnabled}")
+            currentCamera.setFocusDistance(distance * minFocusDistance)
+        }
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun cancelFocusAndMetering() {
+        if (_streamMode.value == StreamMode.MJPEG) {
+            val currentCamera = mjpegCamera ?: return
+            val camera2Control = Camera2CameraControl.from(currentCamera.cameraControl)
+            camera2Control.clearCaptureRequestOptions()
+            currentCamera.cameraControl.cancelFocusAndMetering()
+        } else {
+            var focus = rtspCamera?.isAutoFocusEnabled
+            Log.d("AWA", "RTSP cancel manual , Autofocus before : $focus")
+            rtspCamera?.enableAutoFocus()
+            focus = rtspCamera?.isAutoFocusEnabled
+            Log.d("AWA", "RTSP cancel manual , Autofocus after: $focus")
+        }
+    }
+
+    fun tapToFocus(x: Float, y: Float, width: Float, height: Float) {
+        _settings.value = _settings.value.copy(focusMode = FocusMode.AUTO)
+        val safeW = width.coerceAtLeast(1f)
+        val safeH = height.coerceAtLeast(1f)
+        val clampedX = x.coerceIn(0f, safeW)
+        val clampedY = y.coerceIn(0f, safeH)
+        if (_streamMode.value == StreamMode.MJPEG) {
+            val cameraControl = mjpegCamera?.cameraControl ?: return
+            val pv = previewView
+            val point = if (pv != null && pv.width > 0 && pv.height > 0) {
+                pv.meteringPointFactory.createPoint(
+                    (clampedX / safeW) * pv.width,
+                    (clampedY / safeH) * pv.height
+                )
+            } else {
+                SurfaceOrientedMeteringPointFactory(safeW, safeH).createPoint(clampedX, clampedY)
+            }
+            val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                .build()
+            cameraControl.startFocusAndMetering(action)
+        } else {
+            val cam = rtspCamera ?: return
+            val view = rtspPreviewView ?: return
+            val viewW = view.width.takeIf { it > 0 }?.toFloat() ?: safeW
+            val viewH = view.height.takeIf { it > 0 }?.toFloat() ?: safeH
+            val mappedX = ((clampedX / safeW) * viewW).coerceIn(0f, viewW)
+            val mappedY = ((clampedY / safeH) * viewH).coerceIn(0f, viewH)
+            val now = SystemClock.uptimeMillis()
+            val synthetic = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, mappedX, mappedY, 0)
+            try {
+                cam.tapToFocus(view, synthetic)
+            } catch (e: Exception) {
+                Log.w("AWA", "RTSP tapToFocus failed", e)
+            } finally {
+                synthetic.recycle()
+            }
+        }
+    }
+
+    fun tapToFocus(view: View, event: MotionEvent) {
+        _settings.value = _settings.value.copy(focusMode = FocusMode.AUTO)
+        rtspCamera?.tapToFocus(view, event)
+    }
+
+    fun switchCamera() {
+        val newFacing = if (_settings.value.lensFacing == CameraSelector.LENS_FACING_BACK)
+            CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
+        _settings.value = _settings.value.copy(lensFacing = newFacing)
+        appContext?.getSharedPreferences("awacast_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putInt("lens_facing", newFacing)?.apply()
+        refreshResolutions()
+        refreshHardwareZoomCapabilities(newFacing)
+
+        if (whipEngine != null) {
+            whipEngine?.switchCamera()
+            return
+        }
+        when (_streamMode.value) {
+            StreamMode.MJPEG -> bindCamera() // already re-derives hasFlashUnit via its callback
+            StreamMode.H264_RTSP -> {
+                try {
+                    rtspCamera?.switchCamera()
+                    val flashAvailable = rtspCamera?.cameraCharacteristics
+                        ?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) ?: false
+                    _settings.value = _settings.value.copy(hasFlashUnit = flashAvailable)
+                    Log.d("AWA", "RTSP switchCamera successful")
+                } catch (e: Exception) {
+                    Log.e("AWA", "RTSP switchCamera failed", e)
+                }
+            }
+        }
+    }
+
+    fun setCameraFacing(back: Boolean) {
+        val target = if (back) CameraSelector.LENS_FACING_BACK else CameraSelector.LENS_FACING_FRONT
+        if (_settings.value.lensFacing == target) return
+        applyCameraFacing(target)
+    }
+
+    private fun applyCameraFacing(facing: Int) {
+        _settings.value = _settings.value.copy(lensFacing = facing)
+        appContext?.getSharedPreferences("awacast_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putInt("lens_facing", facing)?.apply()
+        refreshResolutions()
+        refreshHardwareZoomCapabilities(facing)
+        when (_streamMode.value) {
+            StreamMode.MJPEG -> bindCamera()
+            StreamMode.H264_RTSP -> {
+                try {
+                    rtspCamera?.switchCamera()
+                } catch (e: Exception) {
+                    Log.e("AWA", "RTSP switchCamera failed", e)
+                }
+            }
+        }
+    }
+
+    fun toggleFlash() {
+        val targetState = !_settings.value.isFlashEnabled
+        _settings.value = _settings.value.copy(isFlashEnabled = targetState)
+        applyFlash(targetState)
+    }
+
+    private fun setSystemTorchFallback(enable: Boolean) {
+        val ctx = appContext ?: return
+        runCatching {
+            val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return
+            val desiredFacing = if (_settings.value.lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                CameraCharacteristics.LENS_FACING_FRONT
+            } else {
+                CameraCharacteristics.LENS_FACING_BACK
+            }
+            val camId = cm.cameraIdList.firstOrNull { id ->
+                val chars = cm.getCameraCharacteristics(id)
+                chars.get(CameraCharacteristics.LENS_FACING) == desiredFacing &&
+                    (chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true)
+            } ?: return
+            cm.setTorchMode(camId, enable)
+            Log.d("AWA", "System torch fallback camId=$camId enable=$enable")
+        }.onFailure { Log.w("AWA", "System torch fallback failed", it) }
+    }
+
+    fun applyFlash(enable: Boolean) {
+        when (_streamMode.value) {
+            StreamMode.MJPEG -> {
+                val camera = mjpegCamera
+                if (camera != null) {
+                    if (camera.cameraInfo.hasFlashUnit()) {
+                        camera.cameraControl.enableTorch(enable)
+                    } else {
+                        Log.w("AWA", "MJPEG: Device has no flash unit")
+                    }
+                } else {
+                    setSystemTorchFallback(enable)
+                }
+            }
+
+            StreamMode.H264_RTSP -> {
+                val camera = rtspCamera
+                if (camera != null) {
+                    try {
+                        if (enable) {
+                            camera.enableLantern()
+                        } else {
+                            camera.disableLantern()
+                        }
+                        Log.d("AWA", "RTSP Lantern active: ${camera.isLanternEnabled}")
+                    } catch (e: Exception) {
+                        Log.e("AWA", "Failed to toggle RTSP lantern, trying torch fallback", e)
+                        setSystemTorchFallback(enable)
+                    }
+                } else {
+                    setSystemTorchFallback(enable)
+                }
+            }
+        }
+    }
+
+    fun setResolution(res: StreamResolution) {
+        // CHANGED: ignore sizes this camera can't deliver in MJPEG mode
+        if (res !in resolutionsForCurrentMode()) {
+            Log.w("AWA", "Resolution ${res.label} not supported by this camera, ignoring")
+            return
+        }
+        _settings.value = _settings.value.copy(resolution = res)
+        appContext?.getSharedPreferences("awacast_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putString("resolution_key", res.key)?.apply()
+        // A different resolution has different supported frame rates.
+        fpsRangeUnsupported = false
+        when (_streamMode.value) {
+            StreamMode.MJPEG -> {
+                if (cameraProvider != null) bindCamera()
+            }
+            StreamMode.H264_RTSP -> restartRtspCamera("resolution changed to ${res.label}")
+        }
+    }
+
+    /** Stretch correction actually in effect (only while 1080p is selected). */
+    fun effectiveStretchFix(): Float {
+        val s = _settings.value
+        return if (s.resolution == StreamResolution.P1080) s.stretchFix else 1f
+    }
+
+    fun setStretchFix(value: Float) {
+        _settings.value = _settings.value.copy(stretchFix = value.coerceIn(0.67f, 1.5f))
+    }
+
+    fun setQuality(quality: Int) {
+        val clamped = quality.coerceIn(10, 100)
+        _settings.value = _settings.value.copy(jpegQuality = clamped)
+        val updated = _streamConfig.value.copy(jpegQuality = clamped)
+        _streamConfig.value = updated
+        appContext?.let { StreamConfigStore.save(it, updated) }
+    }
+
+    /**
+     * Caps the capture rate at the source. This is what actually lowers phone
+     * CPU/heat and network bandwidth — the desktop client can only drop frames
+     * after the phone has already captured, encoded and sent them.
+     * 0 restores the camera's own default rate.
+     */
+    fun setTargetFps(fps: Int) {
+        val clamped = if (fps <= 0) 0 else fps.coerceIn(1, 120)
+        if (_settings.value.targetFps == clamped) return
+        _settings.value = _settings.value.copy(targetFps = clamped)
+        appContext?.getSharedPreferences("awacast_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putInt("target_fps", clamped)?.apply()
+        // Anything above 30 fps has to be requested when the use cases are bound,
+        // so the camera is rebound. Clearing the flag re-tests whether the camera
+        // accepts the new range.
+        fpsRangeUnsupported = false
+        when (_streamMode.value) {
+            StreamMode.MJPEG -> if (cameraProvider != null) bindCamera()
+            // RootEncoder bakes the rate into prepareVideo, so the stream must restart.
+            StreamMode.H264_RTSP -> if (rtspCamera != null) restartRtspCamera("frame rate changed to $clamped")
+        }
+    }
+
+    fun setZoom(zoom: Float) {
+        val (minZoom, maxZoom) = getZoomRange()
+        val clamped = zoom.coerceIn(minZoom, maxZoom)
+        if (_settings.value.zoom == clamped) return
+        _settings.value = _settings.value.copy(zoom = clamped)
+        applyZoom(clamped)
+    }
+
+    fun pinchZoom(zoomChange: Float) {
+        if (zoomChange <= 0f || zoomChange.isNaN()) return
+        setZoom(_settings.value.zoom * zoomChange)
+    }
+
+    fun getMaxZoom(): Float {
+        val live = when (_streamMode.value) {
+            StreamMode.MJPEG -> mjpegCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio
+            StreamMode.H264_RTSP -> runCatching { rtspCamera?.getZoomRange()?.upper }.getOrNull()
+        }
+        val resolved = live ?: _settings.value.zoomMax
+        return if (resolved > 1f) resolved else _settings.value.zoomMax
+    }
+
+    fun getMinZoom(): Float {
+        val live = when (_streamMode.value) {
+            StreamMode.MJPEG -> mjpegCamera?.cameraInfo?.zoomState?.value?.minZoomRatio
+            StreamMode.H264_RTSP -> runCatching { rtspCamera?.getZoomRange()?.lower }.getOrNull()
+        }
+        val resolved = live ?: _settings.value.zoomMin
+        return if (resolved <= 1f) resolved else 1f
+    }
+
+    fun getZoomRange(): Pair<Float, Float> {
+        val min = getMinZoom()
+        val max = getMaxZoom()
+        return min to maxOf(max, min)
+    }
+
+    private fun applyZoom(zoom: Float) {
+        when (_streamMode.value) {
+            StreamMode.MJPEG -> runCatching {
+                mjpegCamera?.cameraControl?.setZoomRatio(zoom)
+            }.onFailure { Log.e("AWA", "MJPEG setZoomRatio failed", it) }
+            StreamMode.H264_RTSP -> runCatching {
+                rtspCamera?.setZoom(zoom)
+            }.onFailure { Log.e("AWA", "RTSP setZoom failed", it) }
+        }
+    }
+
+    fun setExposure(index: Int) {
+        val range = _settings.value.exposureRange
+        val clampedIndex = index.coerceIn(range.first, range.last)
+        if (_streamMode.value == StreamMode.MJPEG) {
+            mjpegCamera?.cameraControl?.setExposureCompensationIndex(clampedIndex)
+        } else {
+            rtspCamera?.exposure = clampedIndex
+        }
+        _settings.value = _settings.value.copy(exposureIndex = clampedIndex)
+    }
+
+    /**
+     * Debug-only in-process stream stop that optionally preserves [ScreenCaptureService.currentProjection]
+     * so automated screen-mirroring matrices only request MediaProjection consent once.
+     */
+    fun debugStopStream(keepScreenProjection: Boolean = true) {
+        if (keepScreenProjection && ScreenCaptureService.currentProjection != null) {
+            val eng = screenEngine
+            screenEngine = null
+            runCatching { eng?.stop() }
+            val whip = whipEngine
+            whipEngine = null
+            runCatching { whip?.stop() }
+            stopActiveStream()
+            _isServerRunning.value = false
+            _streamEngineState.value = StreamEngineState.IDLE
+            _activeClientCount.value = 0
+            _liveFps.value = 0
+        } else {
+            _isServerRunning.value = false
+            stopActiveStream()
+            stopScreenMirroring(stoppedBySystem = false)
+            appContext?.let { StreamForegroundService.stop(it) }
+        }
+    }
+
+    /**
+     * Debug-only in-process hot-switch for automated full-matrix E2E testing.
+     * Reuses active [ScreenCaptureService.currentProjection] when switching SCREEN configs.
+     */
+    fun debugHotSwitchStream(
+        config: StreamConfig,
+        cameraWidth: Int? = null,
+        cameraHeight: Int? = null,
+        cameraFps: Int? = null,
+        bitrateKbps: Int = 0,
+    ) {
+        val ctx = appContext ?: return
+        debugStopStream(keepScreenProjection = config.source == StreamSource.SCREEN)
+
+        val sanitized = StreamConfigValidator.sanitize(config, _hardwareCodecCapabilities.value)
+        _streamConfig.value = sanitized
+        _streamMode.value = if (sanitized.protocol == StreamProtocol.HTTP_MJPEG) StreamMode.MJPEG else StreamMode.H264_RTSP
+        StreamConfigStore.save(ctx, sanitized)
+
+        if (bitrateKbps >= 0) {
+            _rtspBitrateKbps.value = bitrateKbps.coerceIn(0, 100_000)
+        }
+
+        if (sanitized.source == StreamSource.CAMERA) {
+            var updatedSettings = _settings.value
+            if (cameraWidth != null && cameraHeight != null) {
+                val targetLong = maxOf(cameraWidth, cameraHeight)
+                val targetShort = minOf(cameraWidth, cameraHeight)
+                val matched = _settings.value.supportedResolutions.firstOrNull {
+                    maxOf(it.size.width, it.size.height) == targetLong &&
+                        minOf(it.size.width, it.size.height) == targetShort
+                } ?: StreamResolution(Size(targetLong, targetShort))
+                updatedSettings = updatedSettings.copy(resolution = matched)
+            }
+            if (cameraFps != null) {
+                updatedSettings = updatedSettings.copy(targetFps = cameraFps.coerceIn(0, 240))
+            }
+            _settings.value = updatedSettings
+            _lastStreamError.value = null
+            _isServerRunning.value = true
+
+            when {
+                sanitized.protocol == StreamProtocol.WEBRTC_WHIP -> {
+                    standaloneAudioEngine.stop()
+                    startWhipEngine(sanitized)
+                }
+                sanitized.protocol == StreamProtocol.HTTP_MJPEG -> {
+                    syncMjpegStandaloneAudio(shouldRun = true)
+                    _showLocalPreview.value = true
+                    _isPreviewActive.value = true
+                    if (mjpegCamera == null) bindCamera()
+                }
+                isRtspServerMode() -> {
+                    standaloneAudioEngine.stop()
+                    rtspWakeRequested = true
+                    scheduleRtspCameraStart()
+                }
+                RootEncoderConfigMapper.isRootEncoderProtocol(sanitized.protocol) -> {
+                    standaloneAudioEngine.stop()
+                    rtspWakeRequested = true
+                    scheduleRtspCameraStart()
+                }
+            }
+        } else {
+            refreshScreenCapabilities()
+            if (ScreenCaptureService.currentProjection == null) {
+                Log.e("AWA", "debugHotSwitchStream(SCREEN): ScreenCaptureService.currentProjection is null")
+                _lastStreamError.value = "MediaProjection not active"
+                return
+            }
+            _lastStreamError.value = null
+            _isServerRunning.value = true
+            if (sanitized.protocol == StreamProtocol.WEBRTC_WHIP) {
+                startWhipEngine(sanitized)
+            } else {
+                launchScreenEngineAfterForegroundReady(ctx, sanitized)
+            }
+        }
+    }
+
+    override fun onCleared() {
+        stopScreenMirroring(stoppedBySystem = false)
+        standaloneAudioEngine.stop()
+        stopRtspWakeListener()
+        hideLocalPreview(restoreRtspWakeListener = false)
+        unbindCamera()
+        stopRtspCamera()
+        AwaDiscovery.unregister()
+    }
+}

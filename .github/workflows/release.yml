@@ -1,0 +1,287 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    outputs:
+      version_tag: ${{ steps.meta.outputs.version_tag }}
+      version_num: ${{ steps.meta.outputs.version_num }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.version }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          NUM="${TAG#v}"
+          echo "version_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_num=${NUM}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode Android release keystore (if configured)
+        id: keystore
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.AWACAST_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            KS_PATH="$RUNNER_TEMP/awacast-release.jks"
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KS_PATH"
+            echo "AWACAST_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run unit tests & build release APK
+        working-directory: android
+        env:
+          AWACAST_STORE_PASSWORD: ${{ secrets.AWACAST_STORE_PASSWORD }}
+          AWACAST_KEY_ALIAS: ${{ secrets.AWACAST_KEY_ALIAS }}
+          AWACAST_KEY_PASSWORD: ${{ secrets.AWACAST_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon --console=plain
+
+      - name: Verify APK signature with apksigner
+        if: steps.keystore.outputs.has_keystore == 'true'
+        shell: bash
+        run: |
+          APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          "$APKSIGNER" verify --verbose --print-certs android/app/build/outputs/apk/release/app-release.apk
+
+      - name: Clean up temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/awacast-release.jks"
+
+      - name: Stage & upload Android APK
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/AwaCast-Android-${{ steps.meta.outputs.version_tag }}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-release-artifact
+          path: dist/AwaCast-Android-${{ steps.meta.outputs.version_tag }}.apk
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows Installer & Portable ZIP
+    runs-on: windows-latest
+    needs: [build-android]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core -> target
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: master
+          cache: true
+
+      - name: Ensure NSIS (makensis) is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) {
+            choco install nsis -y --no-progress
+          }
+          if (Test-Path 'C:\Program Files (x86)\NSIS') {
+            'C:\Program Files (x86)\NSIS' | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+
+      - name: Fetch FFmpeg, MediaMTX, ADB Platform-Tools & build Softcam
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # 1. FFmpeg shared dev build (headers + libs + DLLs)
+          $ffmpegZip = Join-Path $env:RUNNER_TEMP 'ffmpeg-shared.zip'
+          $ffmpegRoot = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          Invoke-WebRequest -Uri 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip' -OutFile $ffmpegZip
+          Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegRoot -Force
+          $ffmpegDir = (Get-ChildItem $ffmpegRoot -Directory | Select-Object -First 1).FullName
+          "FFMPEG_DIR=$ffmpegDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$ffmpegDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          if (Test-Path 'C:\Program Files\LLVM\bin') {
+            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
+
+          # 2. MediaMTX sidecar
+          .\scripts\fetch-mediamtx.ps1
+
+          # 3. Google ADB Platform-Tools
+          $adbZip = Join-Path $env:RUNNER_TEMP 'platform-tools.zip'
+          $adbTmp = Join-Path $env:RUNNER_TEMP 'platform-tools-extract'
+          Invoke-WebRequest -Uri 'https://dl.google.com/android/repository/platform-tools-latest-windows.zip' -OutFile $adbZip
+          Expand-Archive -Path $adbZip -DestinationPath $adbTmp -Force
+          New-Item -ItemType Directory -Force -Path 'third_party\adb' | Out-Null
+          foreach ($f in @('adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll')) {
+            Copy-Item (Join-Path $adbTmp "platform-tools\$f") "third_party\adb\$f" -Force
+          }
+
+          # 4. Softcam virtual camera filter (built cleanly from tshino/softcam)
+          $softcamSrc = Join-Path $env:RUNNER_TEMP 'softcam-src'
+          git clone --depth 1 https://github.com/tshino/softcam.git $softcamSrc
+          cmake -S $softcamSrc -B "$softcamSrc\build" -A x64
+          cmake --build "$softcamSrc\build" --config Release --target softcam
+          New-Item -ItemType Directory -Force -Path 'third_party\softcam' | Out-Null
+          Copy-Item "$softcamSrc\build\softcam\Release\softcam.dll" 'third_party\softcam\softcam.dll' -Force
+          Copy-Item "$softcamSrc\build\softcam\Release\softcam.lib" 'third_party\softcam\softcam.lib' -Force
+
+      - name: Stage 1 — Build Windows binaries (awacast-core & awacast-desktop)
+        shell: pwsh
+        run: |
+          .\scripts\build-desktop-release.ps1 -Version "${{ needs.build-android.outputs.version_num }}" -Stage build -SkipFetchMediaMtx
+
+      - name: Upload unsigned Windows binaries for optional code signing
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-awacast-bins
+          path: |
+            desktop/build/windows/x64/runner/Release/awacast-desktop.exe
+            desktop/build/windows/x64/runner/Release/awacast-core.exe
+          if-no-files-found: error
+
+      # -----------------------------------------------------------------------
+      # SignPath Foundation — Stage 1 (Sign awacast-desktop.exe & awacast-core.exe)
+      # Uncomment after SignPath Foundation onboarding & setting SIGNPATH_* secrets.
+      # Only signs first-party binaries; never touches mediamtx/adb/softcam/FFmpeg.
+      # -----------------------------------------------------------------------
+      # - name: Sign Windows binaries via SignPath
+      #   uses: signpath/github-action-submit-signing-request@v2
+      #   with:
+      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+      #     organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+      #     project-slug: awacast
+      #     signing-policy-slug: release-signing
+      #     artifact-configuration-slug: awacast-binaries
+      #     github-artifact-name: unsigned-awacast-bins
+      #     wait-for-completion: true
+      #     output-artifact-directory: desktop/build/windows/x64/runner/Release
+
+      - name: Stage 2 — Package Portable ZIP & NSIS Setup Installer
+        shell: pwsh
+        run: |
+          .\scripts\build-desktop-release.ps1 -Version "${{ needs.build-android.outputs.version_num }}" -Stage package -SkipFetchMediaMtx
+
+      - name: Upload unsigned NSIS installer for optional code signing
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-awacast-setup
+          path: dist/AwaCast-Desktop-win64-setup.exe
+          if-no-files-found: error
+
+      # -----------------------------------------------------------------------
+      # SignPath Foundation — Stage 2 (Sign NSIS installer & verify Authenticode)
+      # Uncomment after SignPath Foundation onboarding & setting SIGNPATH_* secrets.
+      # -----------------------------------------------------------------------
+      # - name: Sign NSIS installer via SignPath
+      #   uses: signpath/github-action-submit-signing-request@v2
+      #   with:
+      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+      #     organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+      #     project-slug: awacast
+      #     signing-policy-slug: release-signing
+      #     artifact-configuration-slug: awacast-installer
+      #     github-artifact-name: unsigned-awacast-setup
+      #     wait-for-completion: true
+      #     output-artifact-directory: dist
+      #
+      # - name: Verify installer Authenticode signature
+      #   shell: pwsh
+      #   run: |
+      #     $sig = Get-AuthenticodeSignature 'dist\AwaCast-Desktop-win64-setup.exe'
+      #     Write-Host "Authenticode status: $($sig.Status) ($($sig.SignerCertificate.Subject))"
+      #     if ($sig.Status -ne 'Valid') { throw "Invalid Authenticode signature: $($sig.Status)" }
+
+      - name: Upload final Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-artifacts
+          path: |
+            dist/AwaCast-Desktop-win64-setup.exe
+            dist/AwaCast-Desktop-win64-portable.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-android, build-windows]
+    permissions:
+      contents: write
+    steps:
+      - name: Download Android artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release-artifact
+          path: release-assets
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-artifacts
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        shell: bash
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-android.outputs.version_tag }}
+          name: AwaCast ${{ needs.build-android.outputs.version_tag }}
+          generate_release_notes: true
+          body: |
+            ## AwaCast ${{ needs.build-android.outputs.version_tag }}
+
+            ### Downloads
+            - **Windows Installer**: `AwaCast-Desktop-win64-setup.exe` (registers Softcam virtual camera & optional MediaMTX firewall rule)
+            - **Windows Portable**: `AwaCast-Desktop-win64-portable.zip`
+            - **Android APK (`arm64-v8a`)**: `AwaCast-Android-${{ needs.build-android.outputs.version_tag }}.apk`
+
+            ### Verification & SmartScreen Note
+            - Verify downloaded files against `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt` or PowerShell `Get-FileHash`).
+            - Windows builds are currently unsigned open-source releases; Windows Defender SmartScreen may display an "Unknown publisher" prompt on first run (click **More info -> Run anyway** after verifying the SHA-256 hash).
+          files: |
+            release-assets/*

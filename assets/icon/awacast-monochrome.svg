@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <mask id="monoCutout">
+      <rect width="1024" height="1024" fill="#FFFFFF"/>
+      <path fill="none" stroke="#000000" stroke-width="38" stroke-linecap="round" d="M 672 545 A 160 160 0 1 1 512 385"/>
+      <path fill="none" stroke="#000000" stroke-width="38" stroke-linecap="round" d="M 571.9 396.6 A 160 160 0 0 1 660.4 485.1"/>
+      <path fill="none" stroke="#000000" stroke-width="36" stroke-linecap="round" d="M 588.6 334.5 A 224 224 0 0 1 727.3 483.3"/>
+      <circle cx="512" cy="545" r="92" fill="#000000"/>
+    </mask>
+  </defs>
+  <g transform="translate(512 512) scale(0.72) translate(-512 -512)">
+    <path fill="#000000" mask="url(#monoCutout)" d="M 512 232 L 592 232 C 618 232 630 246 644 264 C 690 226 732 198 764 202 C 804 207 820 264 824 334 C 844 358 854 388 854 426 L 854 684 C 854 762 794 820 718 820 L 306 820 C 230 820 170 762 170 684 L 170 426 C 170 388 180 358 200 334 C 204 264 220 207 260 202 C 292 198 334 226 380 264 C 394 246 406 232 432 232 Z"/>
+  </g>
+</svg>
