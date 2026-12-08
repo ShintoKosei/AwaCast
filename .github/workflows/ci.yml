@@ -15,31 +15,31 @@ concurrency:
 
 jobs:
   android-check:
-    name: Android Unit Tests & Debug Build
+    name: Android Unit Tests & R8 Release Build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
-      - name: Run Android tests and debug build
+      - name: Run Android tests and R8 release build
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleDebug --no-daemon --console=plain
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon --console=plain
 
   core-check:
     name: Rust Core Tests
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -69,11 +69,61 @@ jobs:
         shell: pwsh
         run: cargo test
 
+  native-vcam-check:
+    name: Native Virtual Camera (DirectShow & Win11 MF)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build DirectShow & Win11 MF virtual camera DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S native/dshow-vcam -B build/dshow-vcam -A x64
+          cmake --build build/dshow-vcam --config Release
+          cmake -S native/mf-vcam -B build/mf-vcam -A x64
+          cmake --build build/mf-vcam --config Release
+
+      - name: Verify DLL artifacts and exported symbols
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsInstall = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path (Join-Path $vsInstall 'VC\Tools\MSVC') -Filter 'dumpbin.exe' -Recurse |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw 'dumpbin.exe not found in Visual Studio installation' }
+
+          $checks = @(
+            @{
+              Path = 'build\dshow-vcam\Release\awacast-dshow-vcam.dll'
+              Exports = @('DllCanUnloadNow', 'DllGetClassObject', 'DllRegisterServer', 'DllUnregisterServer')
+            },
+            @{
+              Path = 'build\mf-vcam\Release\awacast-mf-vcam.dll'
+              Exports = @('DllCanUnloadNow', 'DllGetClassObject', 'DllRegisterServer', 'DllUnregisterServer', 'awacast_mf_vcam_is_supported', 'awacast_mf_vcam_start', 'awacast_mf_vcam_stop')
+            }
+          )
+
+          foreach ($c in $checks) {
+            if (-not (Test-Path $c.Path)) { throw "Missing built DLL: $($c.Path)" }
+            $size = (Get-Item $c.Path).Length
+            if ($size -le 0) { throw "Empty DLL: $($c.Path)" }
+            $out = (& $dumpbin /NOLOGO /EXPORTS $c.Path | Out-String)
+            foreach ($sym in $c.Exports) {
+              if ($out -notmatch "\b$([regex]::Escape($sym))\b") {
+                throw "Missing expected export '$sym' in $($c.Path)"
+              }
+            }
+            Write-Host "Verified $($c.Path) ($size bytes, $($c.Exports.Count) exports OK)"
+          }
+
   desktop-check:
     name: Flutter Desktop Analyze & Tests
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2

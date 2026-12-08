@@ -76,7 +76,7 @@ if ($Stage -in @('all', 'build')) {
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" }
     Pop-Location
 
-    # 4. Build Flutter Windows Release (CMake bundles awacast-core, required FFmpeg DLLs, softcam, adb, mediamtx)
+    # 4. Build Flutter Windows Release (CMake bundles awacast-core, required FFmpeg DLLs, native vcam DLLs, adb, mediamtx)
     Write-Host '=== Building Flutter Windows (release) ==='
     Push-Location (Join-Path $root 'desktop')
     flutter build windows --release
@@ -94,8 +94,8 @@ if ($Stage -in @('all', 'package')) {
     Assert-ReleaseBundle
 
     # Write one-click register/unregister helper scripts for Portable ZIP users
-    Set-Content -Path (Join-Path $releaseDir 'register-vcam.bat') -Encoding ASCII -Value "@echo off`r`nregsvr32 /s `"%~dp0awacast-dshow-vcam.dll`"`r`nregsvr32 /s `"%~dp0awacast-mf-vcam.dll`"`r`necho AwaCast Virtual Camera registered.`r`npause`r`n"
-    Set-Content -Path (Join-Path $releaseDir 'unregister-vcam.bat') -Encoding ASCII -Value "@echo off`r`nregsvr32 /u /s `"%~dp0awacast-dshow-vcam.dll`"`r`nregsvr32 /u /s `"%~dp0awacast-mf-vcam.dll`"`r`necho AwaCast Virtual Camera unregistered.`r`npause`r`n"
+    Set-Content -Path (Join-Path $releaseDir 'register-vcam.bat') -Encoding ASCII -Value "@echo off`r`nregsvr32 /s `"%~dp0awacast-dshow-vcam.dll`"`r`nif errorlevel 1 goto :fail`r`nregsvr32 /s `"%~dp0awacast-mf-vcam.dll`"`r`nif errorlevel 1 goto :fail`r`necho AwaCast Virtual Camera registered.`r`npause`r`nexit /b 0`r`n:fail`r`necho Registration failed. Please right-click and choose Run as administrator.`r`npause`r`nexit /b 1`r`n"
+    Set-Content -Path (Join-Path $releaseDir 'unregister-vcam.bat') -Encoding ASCII -Value "@echo off`r`nregsvr32 /u /s `"%~dp0awacast-dshow-vcam.dll`"`r`nif errorlevel 1 goto :fail`r`nregsvr32 /u /s `"%~dp0awacast-mf-vcam.dll`"`r`nif errorlevel 1 goto :fail`r`necho AwaCast Virtual Camera unregistered.`r`npause`r`nexit /b 0`r`n:fail`r`necho Unregistration failed. Please right-click and choose Run as administrator.`r`npause`r`nexit /b 1`r`n"
 
     # 6. Create Portable ZIP (maximum compression)
     $zipOut = Join-Path $distDir 'AwaCast-Desktop-win64-portable.zip'

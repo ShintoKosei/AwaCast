@@ -22,7 +22,7 @@ jobs:
       version_tag: ${{ steps.meta.outputs.version_tag }}
       version_num: ${{ steps.meta.outputs.version_num }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve release version
         id: meta
@@ -38,13 +38,13 @@ jobs:
           echo "version_num=${NUM}" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Decode Android release keystore (if configured)
         id: keystore
@@ -95,7 +95,7 @@ jobs:
           fi
           cp "$APK_SRC" "dist/AwaCast-Android-${{ steps.meta.outputs.version_tag }}.apk"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: android-release-artifact
           path: dist/AwaCast-Android-${{ steps.meta.outputs.version_tag }}.apk
@@ -106,7 +106,7 @@ jobs:
     runs-on: windows-latest
     needs: [build-android]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -162,24 +162,26 @@ jobs:
             Copy-Item (Join-Path $adbTmp "platform-tools\$f") "third_party\adb\$f" -Force
           }
 
-      - name: Stage 1 — Build Windows binaries (awacast-core & awacast-desktop)
+      - name: Stage 1 — Build Windows binaries (awacast-core, awacast-desktop & native vcam DLLs)
         shell: pwsh
         run: |
           .\scripts\build-desktop-release.ps1 -Version "${{ needs.build-android.outputs.version_num }}" -Stage build -SkipFetchMediaMtx
 
       - name: Upload unsigned Windows binaries for optional code signing
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unsigned-awacast-bins
           path: |
             desktop/build/windows/x64/runner/Release/awacast-desktop.exe
             desktop/build/windows/x64/runner/Release/awacast-core.exe
+            desktop/build/windows/x64/runner/Release/awacast-dshow-vcam.dll
+            desktop/build/windows/x64/runner/Release/awacast-mf-vcam.dll
           if-no-files-found: error
 
       # -----------------------------------------------------------------------
-      # SignPath Foundation — Stage 1 (Sign awacast-desktop.exe & awacast-core.exe)
+      # SignPath Foundation — Stage 1 (Sign first-party EXE & native vcam DLLs)
       # Uncomment after SignPath Foundation onboarding & setting SIGNPATH_* secrets.
-      # Only signs first-party binaries; never touches mediamtx/adb/softcam/FFmpeg.
+      # Only signs first-party binaries; never touches mediamtx/adb/FFmpeg.
       # -----------------------------------------------------------------------
       # - name: Sign Windows binaries via SignPath
       #   uses: signpath/github-action-submit-signing-request@v2
@@ -199,7 +201,7 @@ jobs:
           .\scripts\build-desktop-release.ps1 -Version "${{ needs.build-android.outputs.version_num }}" -Stage package -SkipFetchMediaMtx
 
       - name: Upload unsigned NSIS installer for optional code signing
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unsigned-awacast-setup
           path: dist/AwaCast-Desktop-win64-setup.exe
@@ -229,7 +231,7 @@ jobs:
       #     if ($sig.Status -ne 'Valid') { throw "Invalid Authenticode signature: $($sig.Status)" }
 
       - name: Upload final Windows release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-release-artifacts
           path: |
@@ -245,13 +247,13 @@ jobs:
       contents: write
     steps:
       - name: Download Android artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: android-release-artifact
           path: release-assets
 
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: windows-release-artifacts
           path: release-assets
@@ -264,7 +266,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.build-android.outputs.version_tag }}
           name: AwaCast ${{ needs.build-android.outputs.version_tag }}
