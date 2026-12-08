@@ -87,7 +87,13 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cp android/app/build/outputs/apk/release/app-release.apk "dist/AwaCast-Android-${{ steps.meta.outputs.version_tag }}.apk"
+          APK_SRC="$(ls android/app/build/outputs/apk/release/app-release*.apk | head -n 1)"
+          if [ -z "$APK_SRC" ]; then
+            echo "Release APK not found!" >&2
+            ls -la android/app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+          cp "$APK_SRC" "dist/AwaCast-Android-${{ steps.meta.outputs.version_tag }}.apk"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -126,8 +132,10 @@ jobs:
             'C:\Program Files (x86)\NSIS' | Out-File -FilePath $env:GITHUB_PATH -Append
           }
 
-      - name: Fetch FFmpeg, MediaMTX, ADB Platform-Tools & build Softcam
+      - name: Fetch FFmpeg, MediaMTX, ADB Platform-Tools & Softcam
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
 
@@ -156,14 +164,47 @@ jobs:
             Copy-Item (Join-Path $adbTmp "platform-tools\$f") "third_party\adb\$f" -Force
           }
 
-          # 4. Softcam virtual camera filter (built cleanly from tshino/softcam)
-          $softcamSrc = Join-Path $env:RUNNER_TEMP 'softcam-src'
-          git clone --depth 1 https://github.com/tshino/softcam.git $softcamSrc
-          cmake -S $softcamSrc -B "$softcamSrc\build" -A x64
-          cmake --build "$softcamSrc\build" --config Release --target softcam
+          # 4. Softcam: try GitHub Release prebuilt x64 archive first, fallback to MSBuild on softcam.sln
           New-Item -ItemType Directory -Force -Path 'third_party\softcam' | Out-Null
-          Copy-Item "$softcamSrc\build\softcam\Release\softcam.dll" 'third_party\softcam\softcam.dll' -Force
-          Copy-Item "$softcamSrc\build\softcam\Release\softcam.lib" 'third_party\softcam\softcam.lib' -Force
+          $softcamReady = $false
+          try {
+            $ghHeaders = @{ 'User-Agent' = 'awacast-release'; 'Accept' = 'application/vnd.github+json' }
+            if ($env:GITHUB_TOKEN) { $ghHeaders['Authorization'] = "Bearer $($env:GITHUB_TOKEN)" }
+            $scRel = Invoke-RestMethod -Uri 'https://api.github.com/repos/tshino/softcam/releases/latest' -Headers $ghHeaders -TimeoutSec 20
+            $scAsset = $scRel.assets | Where-Object { $_.name -match '\.zip$' } | Select-Object -First 1
+            if ($scAsset) {
+              $scZip = Join-Path $env:RUNNER_TEMP 'softcam-release.zip'
+              $scTmp = Join-Path $env:RUNNER_TEMP 'softcam-release'
+              Invoke-WebRequest -Uri $scAsset.browser_download_url -Headers $ghHeaders -OutFile $scZip
+              Expand-Archive -Path $scZip -DestinationPath $scTmp -Force
+              $dll = Get-ChildItem $scTmp -Recurse -Filter 'softcam.dll' | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+              $lib = Get-ChildItem $scTmp -Recurse -Filter 'softcam.lib' | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+              if ($dll -and $lib) {
+                Copy-Item $dll.FullName 'third_party\softcam\softcam.dll' -Force
+                Copy-Item $lib.FullName 'third_party\softcam\softcam.lib' -Force
+                $softcamReady = $true
+              }
+            }
+          } catch {
+            Write-Host "Softcam release fetch note: $($_.Exception.Message)"
+          }
+
+          if (-not $softcamReady) {
+            Write-Host 'Prebuilt x64 softcam archive not found in latest release; building softcam.sln via MSBuild...'
+            $softcamSrc = Join-Path $env:RUNNER_TEMP 'softcam-src'
+            if (Test-Path $softcamSrc) { Remove-Item $softcamSrc -Recurse -Force }
+            git clone --depth 1 https://github.com/tshino/softcam.git $softcamSrc
+            $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+            $msbuild = & $vswhere -latest -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+            if (-not $msbuild) { throw 'MSBuild.exe not found on runner' }
+            & $msbuild (Join-Path $softcamSrc 'softcam.sln') /m /p:Configuration=Release /p:Platform=x64 /t:softcam
+            if ($LASTEXITCODE -ne 0) { throw "MSBuild softcam failed ($LASTEXITCODE)" }
+            $dll = Get-ChildItem $softcamSrc -Recurse -Filter 'softcam.dll' | Where-Object { $_.FullName -match 'x64\\Release' } | Select-Object -First 1
+            $lib = Get-ChildItem $softcamSrc -Recurse -Filter 'softcam.lib' | Where-Object { $_.FullName -match 'x64\\Release' } | Select-Object -First 1
+            if (-not $dll -or -not $lib) { throw 'Built softcam.dll/softcam.lib not found under x64\Release' }
+            Copy-Item $dll.FullName 'third_party\softcam\softcam.dll' -Force
+            Copy-Item $lib.FullName 'third_party\softcam\softcam.lib' -Force
+          }
 
       - name: Stage 1 — Build Windows binaries (awacast-core & awacast-desktop)
         shell: pwsh
