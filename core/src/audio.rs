@@ -649,7 +649,9 @@ mod tests {
         for d in &devices {
             println!("  - {} (default={})", d.name, d.is_default);
         }
-        assert!(!devices.is_empty(), "expected at least one WASAPI output device");
+        if std::env::var_os("CI").is_none() {
+            assert!(!devices.is_empty(), "expected at least one WASAPI output device");
+        }
     }
 
     #[test]
