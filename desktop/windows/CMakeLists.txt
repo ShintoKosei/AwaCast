@@ -124,6 +124,7 @@ endif()
 
 set(AWC_FFMPEG_DIR "$ENV{FFMPEG_DIR}")
 if(AWC_FFMPEG_DIR)
+  file(TO_CMAKE_PATH "${AWC_FFMPEG_DIR}" AWC_FFMPEG_DIR)
   foreach(_ffmpeg_dll
       avcodec-63.dll avformat-63.dll
       avutil-61.dll swresample-7.dll swscale-10.dll)
