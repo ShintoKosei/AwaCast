@@ -81,6 +81,12 @@ Turn your Android device into a high-frame-rate Windows virtual camera, screen m
 
 ## Build from Source
 
+### Clone Repository (with Submodules)
+```powershell
+git clone --recurse-submodules https://github.com/ShintoKosei/AwaCast.git
+```
+If you already cloned the repository, run `git submodule update --init --recursive` to initialize submodules.
+
 ### Prerequisites
 - **Android**: JDK 21, Android SDK (API 37.1)
 - **Windows Desktop**: Visual Studio 2022 (MSVC x64 C++), Rust toolchain (Edition 2024), FFmpeg 9.1 shared dev libs (`FFMPEG_DIR`), `libclang` (`LIBCLANG_PATH`), Flutter SDK (Windows desktop enabled), optional NSIS (`makensis`)
@@ -137,11 +143,11 @@ Outputs in `dist/`:
 
 This project builds upon and incorporates the following open-source projects:
 
-- [**Android-Webcam-Project**](https://github.com/soubhagyajit/Android-Webcam-Project) — Upstream base project reference
-- [**softcam**](https://github.com/tshino/softcam) — Windows DirectShow virtual camera filter (MIT)
-- [**MediaMTX**](https://github.com/bluenviron/mediamtx) — Multi-protocol media ingest server (MIT)
-- [**FFmpeg**](https://ffmpeg.org/) — Media demuxing and hardware-accelerated decoding (LGPL / GPL)
-- [**RootEncoder**](https://github.com/pedroSG94/RootEncoder) — Android media encoding and streaming engine (Apache-2.0)
-- [**flutter_miuix**](https://github.com/sky24n/flutter_miuix) / [**Miuix**](https://github.com/compose-miuix-ui/miuix) — Cross-platform Miuix UI components (Apache-2.0)
+- [soubhagyajit/Android-Webcam-Project](https://github.com/soubhagyajit/Android-Webcam-Project) — Upstream base project reference
+- [tshino/softcam](https://github.com/tshino/softcam) — Windows DirectShow virtual camera filter (MIT)
+- [bluenviron/mediamtx](https://github.com/bluenviron/mediamtx) — Multi-protocol media ingest server (MIT)
+- [FFmpeg](https://ffmpeg.org/) — Media demuxing and hardware-accelerated decoding (LGPL / GPL)
+- [pedroSG94/RootEncoder](https://github.com/pedroSG94/RootEncoder) — Android media encoding and streaming engine (Apache-2.0)
+- [compose-miuix-ui/miuix](https://github.com/compose-miuix-ui/miuix) / [sky24n/flutter_miuix](https://github.com/sky24n/flutter_miuix) — Cross-platform Miuix UI components (Apache-2.0)
 
 This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE) for full terms and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for third-party copyright notices.

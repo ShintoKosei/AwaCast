@@ -30,6 +30,8 @@ third_party/adb/*.exe
 third_party/adb/*.dll
 third_party/softcam/*.dll
 third_party/softcam/*.lib
+third_party/softcam/build/
+third_party/softcam/x64/
 avcodec-*.dll
 avdevice-*.dll
 avfilter-*.dll

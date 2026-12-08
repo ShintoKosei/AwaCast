@@ -23,6 +23,8 @@ jobs:
       version_num: ${{ steps.meta.outputs.version_num }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Resolve release version
         id: meta
@@ -107,6 +109,8 @@ jobs:
     needs: [build-android]
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -132,10 +136,8 @@ jobs:
             'C:\Program Files (x86)\NSIS' | Out-File -FilePath $env:GITHUB_PATH -Append
           }
 
-      - name: Fetch FFmpeg, MediaMTX, ADB Platform-Tools & Softcam
+      - name: Fetch FFmpeg, MediaMTX, ADB Platform-Tools & build Softcam submodule
         shell: pwsh
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
 
@@ -164,47 +166,17 @@ jobs:
             Copy-Item (Join-Path $adbTmp "platform-tools\$f") "third_party\adb\$f" -Force
           }
 
-          # 4. Softcam: try GitHub Release prebuilt x64 archive first, fallback to MSBuild on softcam.sln
-          New-Item -ItemType Directory -Force -Path 'third_party\softcam' | Out-Null
-          $softcamReady = $false
-          try {
-            $ghHeaders = @{ 'User-Agent' = 'awacast-release'; 'Accept' = 'application/vnd.github+json' }
-            if ($env:GITHUB_TOKEN) { $ghHeaders['Authorization'] = "Bearer $($env:GITHUB_TOKEN)" }
-            $scRel = Invoke-RestMethod -Uri 'https://api.github.com/repos/tshino/softcam/releases/latest' -Headers $ghHeaders -TimeoutSec 20
-            $scAsset = $scRel.assets | Where-Object { $_.name -match '\.zip$' } | Select-Object -First 1
-            if ($scAsset) {
-              $scZip = Join-Path $env:RUNNER_TEMP 'softcam-release.zip'
-              $scTmp = Join-Path $env:RUNNER_TEMP 'softcam-release'
-              Invoke-WebRequest -Uri $scAsset.browser_download_url -Headers $ghHeaders -OutFile $scZip
-              Expand-Archive -Path $scZip -DestinationPath $scTmp -Force
-              $dll = Get-ChildItem $scTmp -Recurse -Filter 'softcam.dll' | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
-              $lib = Get-ChildItem $scTmp -Recurse -Filter 'softcam.lib' | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
-              if ($dll -and $lib) {
-                Copy-Item $dll.FullName 'third_party\softcam\softcam.dll' -Force
-                Copy-Item $lib.FullName 'third_party\softcam\softcam.lib' -Force
-                $softcamReady = $true
-              }
-            }
-          } catch {
-            Write-Host "Softcam release fetch note: $($_.Exception.Message)"
-          }
-
-          if (-not $softcamReady) {
-            Write-Host 'Prebuilt x64 softcam archive not found in latest release; building softcam.sln via MSBuild...'
-            $softcamSrc = Join-Path $env:RUNNER_TEMP 'softcam-src'
-            if (Test-Path $softcamSrc) { Remove-Item $softcamSrc -Recurse -Force }
-            git clone --depth 1 https://github.com/tshino/softcam.git $softcamSrc
-            $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-            $msbuild = & $vswhere -latest -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
-            if (-not $msbuild) { throw 'MSBuild.exe not found on runner' }
-            & $msbuild (Join-Path $softcamSrc 'softcam.sln') /m /p:Configuration=Release /p:Platform=x64 /t:softcam
-            if ($LASTEXITCODE -ne 0) { throw "MSBuild softcam failed ($LASTEXITCODE)" }
-            $dll = Get-ChildItem $softcamSrc -Recurse -Filter 'softcam.dll' | Where-Object { $_.FullName -match 'x64\\Release' } | Select-Object -First 1
-            $lib = Get-ChildItem $softcamSrc -Recurse -Filter 'softcam.lib' | Where-Object { $_.FullName -match 'x64\\Release' } | Select-Object -First 1
-            if (-not $dll -or -not $lib) { throw 'Built softcam.dll/softcam.lib not found under x64\Release' }
-            Copy-Item $dll.FullName 'third_party\softcam\softcam.dll' -Force
-            Copy-Item $lib.FullName 'third_party\softcam\softcam.lib' -Force
-          }
+          # 4. Build checked-out third_party/softcam submodule via MSBuild
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $msbuild = & $vswhere -latest -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+          if (-not $msbuild) { throw 'MSBuild.exe not found on runner' }
+          & $msbuild 'third_party\softcam\softcam.sln' /m /p:Configuration=Release /p:Platform=x64 /t:softcam
+          if ($LASTEXITCODE -ne 0) { throw "MSBuild softcam failed ($LASTEXITCODE)" }
+          $dll = Get-ChildItem 'third_party\softcam' -Recurse -Filter 'softcam.dll' | Where-Object { $_.FullName -match 'x64\\Release' } | Select-Object -First 1
+          $lib = Get-ChildItem 'third_party\softcam' -Recurse -Filter 'softcam.lib' | Where-Object { $_.FullName -match 'x64\\Release' } | Select-Object -First 1
+          if (-not $dll -or -not $lib) { throw 'Built softcam.dll/softcam.lib not found under third_party\softcam\x64\Release' }
+          Copy-Item $dll.FullName 'third_party\softcam\softcam.dll' -Force
+          Copy-Item $lib.FullName 'third_party\softcam\softcam.lib' -Force
 
       - name: Stage 1 — Build Windows binaries (awacast-core & awacast-desktop)
         shell: pwsh
@@ -312,17 +284,31 @@ jobs:
         with:
           tag_name: ${{ needs.build-android.outputs.version_tag }}
           name: AwaCast ${{ needs.build-android.outputs.version_tag }}
-          generate_release_notes: true
+          generate_release_notes: false
           body: |
-            ## AwaCast ${{ needs.build-android.outputs.version_tag }}
+            Low-latency Android camera & screen mirror for Windows over USB (ADB) or Wi-Fi (RTSP, SRT, RTMP, WebRTC WHIP).
+
+            ### Highlights
+            - **Dual-Mode Transport**: Active pull (`RTSP` / `MJPEG`) and built-in `MediaMTX` ingest (`SRT` / `RTMP` / `WebRTC WHIP`) with low-latency audio forwarding.
+            - **Native Zero-Copy Pipeline**: Hardware-accelerated decoding (`D3D11VA` / `CUDA`) + Win32 triple-buffered shared memory preview + DirectShow virtual camera (`Softcam`).
+            - **Remote Camera Control**: Adjust lens, zoom, focus, exposure, and flashlight directly from the Windows desktop client.
+            - **Local & Private**: Pure peer-to-peer over LAN or USB with zero telemetry or external server dependencies.
 
             ### Downloads
-            - **Windows Installer**: `AwaCast-Desktop-win64-setup.exe` (registers Softcam virtual camera & optional MediaMTX firewall rule)
-            - **Windows Portable**: `AwaCast-Desktop-win64-portable.zip`
-            - **Android APK (`arm64-v8a`)**: `AwaCast-Android-${{ needs.build-android.outputs.version_tag }}.apk`
+            | Package | Platform | Description |
+            | :--- | :--- | :--- |
+            | `AwaCast-Desktop-win64-setup.exe` | Windows 10/11 (x64) | Standard installer (registers Softcam virtual camera & optional firewall rule) |
+            | `AwaCast-Desktop-win64-portable.zip` | Windows 10/11 (x64) | Standalone portable archive (no installation required) |
+            | `AwaCast-Android-${{ needs.build-android.outputs.version_tag }}.apk` | Android (`arm64-v8a`) | R8-optimized signed Android companion app |
+            | `SHA256SUMS.txt` | All | SHA-256 checksums for all release artifacts |
 
-            ### Verification & SmartScreen Note
-            - Verify downloaded files against `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt` or PowerShell `Get-FileHash`).
-            - Windows builds are currently unsigned open-source releases; Windows Defender SmartScreen may display an "Unknown publisher" prompt on first run (click **More info -> Run anyway** after verifying the SHA-256 hash).
+            ### Verification & Windows SmartScreen
+            Verify file integrity against `SHA256SUMS.txt` before running:
+            ```powershell
+            Get-FileHash .\AwaCast-Desktop-win64-setup.exe -Algorithm SHA256
+            ```
+            > **Note**: Windows binaries are currently unsigned open-source builds. If Windows Defender SmartScreen shows an *"Unknown publisher"* prompt on first launch, verify the SHA-256 hash above and click **More info → Run anyway**.
+
+            **Full Changelog**: https://github.com/ShintoKosei/AwaCast/commits/${{ needs.build-android.outputs.version_tag }}
           files: |
             release-assets/*

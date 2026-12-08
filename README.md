@@ -81,6 +81,12 @@
 
 ## 从源码构建
 
+### 克隆仓库（含子模块）
+```powershell
+git clone --recurse-submodules https://github.com/ShintoKosei/AwaCast.git
+```
+若已克隆仓库，可执行 `git submodule update --init --recursive` 拉取子模块。
+
 ### 环境要求
 - **Android 端**：JDK 21，Android SDK（API 37.1）
 - **Windows 桌面端**：Visual Studio 2022（MSVC x64 C++）、Rust 工具链（Edition 2024）、FFmpeg 9.1 shared 开发库（`FFMPEG_DIR`）、`libclang`（`LIBCLANG_PATH`）、Flutter SDK（已开启 Windows 桌面支持）、可选 NSIS（`makensis`）
@@ -137,11 +143,11 @@ flutter build windows --release
 
 本项目使用了以下开源项目：
 
-- [**Android-Webcam-Project**](https://github.com/soubhagyajit/Android-Webcam-Project) — 上游基础项目参考
-- [**softcam**](https://github.com/tshino/softcam) — Windows DirectShow 虚拟摄像头实现（MIT）
-- [**MediaMTX**](https://github.com/bluenviron/mediamtx) — 多协议流媒体收流网关（MIT）
-- [**FFmpeg**](https://ffmpeg.org/) — 音视频解封装与硬件加速解码（LGPL / GPL）
-- [**RootEncoder**](https://github.com/pedroSG94/RootEncoder) — Android 端音视频编码与推流引擎（Apache-2.0）
-- [**flutter_miuix**](https://github.com/sky24n/flutter_miuix) / [**Miuix**](https://github.com/compose-miuix-ui/miuix) — 双端 Miuix 界面组件库（Apache-2.0）
+- [soubhagyajit/Android-Webcam-Project](https://github.com/soubhagyajit/Android-Webcam-Project) — 上游基础项目参考
+- [tshino/softcam](https://github.com/tshino/softcam) — Windows DirectShow 虚拟摄像头实现（MIT）
+- [bluenviron/mediamtx](https://github.com/bluenviron/mediamtx) — 多协议流媒体收流网关（MIT）
+- [FFmpeg](https://ffmpeg.org/) — 音视频解封装与硬件加速解码（LGPL / GPL）
+- [pedroSG94/RootEncoder](https://github.com/pedroSG94/RootEncoder) — Android 端音视频编码与推流引擎（Apache-2.0）
+- [compose-miuix-ui/miuix](https://github.com/compose-miuix-ui/miuix) / [sky24n/flutter_miuix](https://github.com/sky24n/flutter_miuix) — 双端 Miuix 界面组件库（Apache-2.0）
 
 本项目基于 **GNU General Public License v3.0 (GPL-3.0)** 开源发布，完整条款请参阅 [LICENSE](LICENSE)，第三方组件版权声明请参阅 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
