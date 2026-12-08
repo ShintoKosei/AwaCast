@@ -2685,27 +2685,58 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
                 let need_cam = is_cam_running() && is_cam_active() && cam_client_connected();
 
                 if need_cam {
-                    match SwsSlot::ensure(
-                        &mut sws_full,
-                        source_frame.format(),
-                        width,
-                        height,
-                        ff::format::Pixel::BGR24,
-                        width,
-                        height,
-                    ) {
-                        Ok(sws) => {
-                            if sws.run(source_frame, &mut bgr_frame).is_ok() {
-                                push_frame(IncomingFrame::RawBgr {
-                                    data: bgr_frame.data(0).to_vec(),
-                                    width,
-                                    height,
-                                });
-                            } else {
-                                sws_full = None;
-                            }
+                    if source_frame.format() == ff::format::Pixel::NV12 {
+                        // Zero-copy NV12 path: skip swscale BGR24 conversion completely!
+                        let y_stride = source_frame.stride(0) as u32;
+                        let uv_stride = source_frame.stride(1) as u32;
+                        let y_bytes = (y_stride as usize) * (height as usize);
+                        let uv_bytes = (uv_stride as usize) * ((height as usize) / 2);
+                        let y_plane = source_frame.data(0);
+                        let uv_plane = source_frame.data(1);
+                        if y_plane.len() >= y_bytes && uv_plane.len() >= uv_bytes {
+                            push_frame(IncomingFrame::Nv12 {
+                                y: y_plane[..y_bytes].to_vec(),
+                                uv: uv_plane[..uv_bytes].to_vec(),
+                                y_stride,
+                                uv_stride,
+                                width,
+                                height,
+                            });
                         }
-                        Err(err) => println!("sender: failed to build full sws context: {err}"),
+                    } else {
+                        match SwsSlot::ensure(
+                            &mut sws_full,
+                            source_frame.format(),
+                            width,
+                            height,
+                            ff::format::Pixel::NV12,
+                            width,
+                            height,
+                        ) {
+                            Ok(sws) => {
+                                if sws.run(source_frame, &mut bgr_frame).is_ok() {
+                                    let y_stride = bgr_frame.stride(0) as u32;
+                                    let uv_stride = bgr_frame.stride(1) as u32;
+                                    let y_bytes = (y_stride as usize) * (height as usize);
+                                    let uv_bytes = (uv_stride as usize) * ((height as usize) / 2);
+                                    let y_plane = bgr_frame.data(0);
+                                    let uv_plane = bgr_frame.data(1);
+                                    if y_plane.len() >= y_bytes && uv_plane.len() >= uv_bytes {
+                                        push_frame(IncomingFrame::Nv12 {
+                                            y: y_plane[..y_bytes].to_vec(),
+                                            uv: uv_plane[..uv_bytes].to_vec(),
+                                            y_stride,
+                                            uv_stride,
+                                            width,
+                                            height,
+                                        });
+                                    }
+                                } else {
+                                    sws_full = None;
+                                }
+                            }
+                            Err(err) => println!("sender: failed to build nv12 sws context: {err}"),
+                        }
                     }
                 }
 

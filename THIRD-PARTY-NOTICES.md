@@ -13,30 +13,17 @@ This program is free software: you can redistribute it and/or modify it under th
 
 ## Third-Party Open-Source Components
 
-### 1. softcam (MIT License)
-- Repository: https://github.com/tshino/softcam
-
-```text
-Copyright (c) 2020 tshino
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
+### 1. OBS Studio (`obsproject/obs-studio`, GPL-2.0-or-later)
+- Repository: https://github.com/obsproject/obs-studio
+- Upstream Version / Commit: **`v33.0.3`** (`f2aa9ce69caa7239ef26660b5889de4f53d9880e`)
+- License: **GNU General Public License v2.0 or later (`GPL-2.0-or-later`)**
+- Adapted files in `native/dshow-vcam/` (de-branded, new GUIDs & shared memory name `AwaCastVideoQueue`, GPL §5(a) modification notices added):
+  - `plugins/win-dshow/shared-memory-queue.h` → `native/dshow-vcam/shared-memory-queue.h`
+  - `plugins/win-dshow/shared-memory-queue.c` → `native/dshow-vcam/shared-memory-queue.c`
+  - `plugins/win-dshow/tiny-nv12-scale.h` → `native/dshow-vcam/tiny-nv12-scale.h`
+  - `plugins/win-dshow/tiny-nv12-scale.c` → `native/dshow-vcam/tiny-nv12-scale.c`
+  - `plugins/win-dshow/virtualcam-module/sleepto.h` → `native/dshow-vcam/sleepto.h`
+  - `plugins/win-dshow/virtualcam-module/sleepto.c` → `native/dshow-vcam/sleepto.c`
 
 ### 2. MediaMTX (MIT License)
 - Repository: https://github.com/bluenviron/mediamtx

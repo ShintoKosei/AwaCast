@@ -1,18 +1,419 @@
-// virtual - cam file
-use std::os::raw::c_void;
+// vc_windows.rs — Dual-architecture Virtual Camera backend for AwaCast:
+//   - Shared NV12 triple-buffered Win32 Named Shared Memory queue (`AwaCastVideoQueue`)
+//     compatible with both `awacast-dshow-vcam.dll` (DirectShow) and `awacast-mf-vcam.dll`
+//     (Windows 11 Media Foundation `MFCreateVirtualCamera`).
+//   - Zero-copy NV12 planar write path (skips swscale BGR24 conversion on HW/SW NV12 frames).
+//   - Automatic Windows 11 detection (Build >= 22000 + MFCreateVirtualCamera) with seamless
+//     fallback to DirectShow on Windows 10, plus manual backend selection (`auto`/`mf`/`dshow`).
+
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use zune_jpeg::JpegDecoder;
 
+use crate::resources::resource_path;
+
+#[allow(non_snake_case, non_camel_case_types)]
+mod win32 {
+    use std::ffi::c_void;
+
+    pub type HANDLE = *mut c_void;
+    pub type HMODULE = *mut c_void;
+    pub type BOOL = i32;
+    pub type DWORD = u32;
+    pub type LPCWSTR = *const u16;
+    pub type LPCSTR = *const i8;
+
+    pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
+    pub const PAGE_READWRITE: DWORD = 0x04;
+    pub const FILE_MAP_ALL_ACCESS: DWORD = 0x000F_001F;
+    pub const SECURITY_DESCRIPTOR_REVISION: DWORD = 1;
+
+    #[repr(C)]
+    pub struct SECURITY_DESCRIPTOR {
+        pub data: [u8; 64],
+    }
+
+    #[repr(C)]
+    pub struct SECURITY_ATTRIBUTES {
+        pub nLength: DWORD,
+        pub lpSecurityDescriptor: *mut c_void,
+        pub bInheritHandle: BOOL,
+    }
+
+    #[repr(C)]
+    pub struct OSVERSIONINFOW {
+        pub dwOSVersionInfoSize: DWORD,
+        pub dwMajorVersion: DWORD,
+        pub dwMinorVersion: DWORD,
+        pub dwBuildNumber: DWORD,
+        pub dwPlatformId: DWORD,
+        pub szCSDVersion: [u16; 128],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn CreateFileMappingW(
+            hFile: HANDLE,
+            lpFileMappingAttributes: *const c_void,
+            flProtect: DWORD,
+            dwMaximumSizeHigh: DWORD,
+            dwMaximumSizeLow: DWORD,
+            lpName: LPCWSTR,
+        ) -> HANDLE;
+        pub fn MapViewOfFile(
+            hFileMappingObject: HANDLE,
+            dwDesiredAccess: DWORD,
+            dwFileOffsetHigh: DWORD,
+            dwFileOffsetLow: DWORD,
+            dwNumberOfBytesToMap: usize,
+        ) -> *mut c_void;
+        pub fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> BOOL;
+        pub fn CloseHandle(hObject: HANDLE) -> BOOL;
+        pub fn LoadLibraryW(lpLibFileName: LPCWSTR) -> HMODULE;
+        pub fn GetModuleHandleW(lpModuleName: LPCWSTR) -> HMODULE;
+        pub fn GetProcAddress(hModule: HMODULE, lpProcName: LPCSTR) -> *mut c_void;
+        pub fn FreeLibrary(hLibModule: HMODULE) -> BOOL;
+        pub fn QueryPerformanceCounter(lpPerformanceCount: *mut i64) -> BOOL;
+        pub fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> BOOL;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        pub fn InitializeSecurityDescriptor(
+            pSecurityDescriptor: *mut SECURITY_DESCRIPTOR,
+            dwRevision: DWORD,
+        ) -> BOOL;
+        pub fn SetSecurityDescriptorDacl(
+            pSecurityDescriptor: *mut SECURITY_DESCRIPTOR,
+            bDaclPresent: BOOL,
+            pDacl: *mut c_void,
+            bDaclDefaulted: BOOL,
+        ) -> BOOL;
+    }
+}
+
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn gettime_100ns() -> u64 {
+    unsafe {
+        let mut freq: i64 = 1;
+        let mut now: i64 = 0;
+        win32::QueryPerformanceFrequency(&mut freq);
+        win32::QueryPerformanceCounter(&mut now);
+        if freq <= 0 {
+            return 0;
+        }
+        ((now as f64) * 10_000_000.0 / (freq as f64)) as u64
+    }
+}
+
+fn is_windows_11_or_greater() -> bool {
+    unsafe {
+        let ntdll_name = wide_null("ntdll.dll");
+        let ntdll = win32::GetModuleHandleW(ntdll_name.as_ptr());
+        if ntdll.is_null() {
+            return false;
+        }
+        let proc = win32::GetProcAddress(ntdll, c"RtlGetVersion".as_ptr());
+        if proc.is_null() {
+            return false;
+        }
+        let rtl_get_version: unsafe extern "system" fn(*mut win32::OSVERSIONINFOW) -> i32 =
+            std::mem::transmute(proc);
+        let mut info = std::mem::zeroed::<win32::OSVERSIONINFOW>();
+        info.dwOSVersionInfoSize = std::mem::size_of::<win32::OSVERSIONINFOW>() as u32;
+        if rtl_get_version(&mut info) != 0 {
+            return false;
+        }
+        info.dwMajorVersion > 10 || (info.dwMajorVersion == 10 && info.dwBuildNumber >= 22000)
+    }
+}
+
+// ============================================================================
+// Shared Memory NV12 Ring Queue Writer (`AwaCastVideoQueue`)
+// Binary-compatible with `native/dshow-vcam/shared-memory-queue.c`
+// ============================================================================
+const VIDEO_QUEUE_NAME: &str = "AwaCastVideoQueue";
+const SHARED_QUEUE_STATE_STARTING: u32 = 1;
+const SHARED_QUEUE_STATE_READY: u32 = 2;
+const SHARED_QUEUE_STATE_STOPPING: u32 = 3;
+const FRAME_HEADER_SIZE: usize = 32;
+
+#[repr(C)]
+struct QueueHeader {
+    write_idx: AtomicU32,
+    read_idx: AtomicU32,
+    state: AtomicU32,
+    offsets: [u32; 3],
+    queue_type: u32,
+    cx: u32,
+    cy: u32,
+    interval: u64,
+    reserved: [AtomicU32; 8],
+}
+
+fn align32(v: usize) -> usize {
+    (v + 31) & !31
+}
+
+struct VideoQueueWriter {
+    handle: win32::HANDLE,
+    base: *mut u8,
+    cx: u32,
+    cy: u32,
+    offsets: [usize; 3],
+}
+
+unsafe impl Send for VideoQueueWriter {}
+
+impl VideoQueueWriter {
+    fn create(cx: u32, cy: u32, interval: u64) -> Result<Self, String> {
+        let cx = align4(cx);
+        let cy = align4(cy);
+        let frame_size = (cx as usize) * (cy as usize) * 3 / 2;
+
+        let mut size = align32(std::mem::size_of::<QueueHeader>());
+        let mut offsets = [0usize; 3];
+        for off in &mut offsets {
+            *off = size;
+            size = align32(size + FRAME_HEADER_SIZE + frame_size);
+        }
+
+        let name = wide_null(VIDEO_QUEUE_NAME);
+        unsafe {
+            let mut sd = std::mem::zeroed::<win32::SECURITY_DESCRIPTOR>();
+            let mut sa = std::mem::zeroed::<win32::SECURITY_ATTRIBUTES>();
+            let psa = if win32::InitializeSecurityDescriptor(
+                &mut sd,
+                win32::SECURITY_DESCRIPTOR_REVISION,
+            ) != 0
+                && win32::SetSecurityDescriptorDacl(&mut sd, 1, ptr::null_mut(), 0) != 0
+            {
+                sa.nLength = std::mem::size_of::<win32::SECURITY_ATTRIBUTES>() as u32;
+                sa.lpSecurityDescriptor = (&mut sd as *mut win32::SECURITY_DESCRIPTOR).cast();
+                sa.bInheritHandle = 0;
+                &sa as *const win32::SECURITY_ATTRIBUTES
+            } else {
+                ptr::null()
+            };
+
+            let handle = win32::CreateFileMappingW(
+                win32::INVALID_HANDLE_VALUE,
+                psa.cast(),
+                win32::PAGE_READWRITE,
+                0,
+                size as u32,
+                name.as_ptr(),
+            );
+            if handle.is_null() {
+                return Err("CreateFileMappingW(AwaCastVideoQueue) failed".to_string());
+            }
+
+            let base = win32::MapViewOfFile(handle, win32::FILE_MAP_ALL_ACCESS, 0, 0, 0) as *mut u8;
+            if base.is_null() {
+                win32::CloseHandle(handle);
+                return Err("MapViewOfFile(AwaCastVideoQueue) failed".to_string());
+            }
+
+            ptr::write_bytes(base, 0, std::mem::size_of::<QueueHeader>());
+            let hdr = &*(base as *const QueueHeader);
+            hdr.state.store(SHARED_QUEUE_STATE_STARTING, Ordering::Release);
+            let hdr_mut = &mut *(base as *mut QueueHeader);
+            hdr_mut.offsets = [offsets[0] as u32, offsets[1] as u32, offsets[2] as u32];
+            hdr_mut.queue_type = 0;
+            hdr_mut.cx = cx;
+            hdr_mut.cy = cy;
+            hdr_mut.interval = interval;
+
+            Ok(Self {
+                handle,
+                base,
+                cx,
+                cy,
+                offsets,
+            })
+        }
+    }
+
+    fn header(&self) -> &QueueHeader {
+        unsafe { &*(self.base as *const QueueHeader) }
+    }
+
+    fn heartbeat(&self) -> u32 {
+        self.header().reserved[0].load(Ordering::Relaxed)
+    }
+
+    fn write_nv12(
+        &mut self,
+        y: &[u8],
+        y_stride: usize,
+        uv: &[u8],
+        uv_stride: usize,
+        timestamp_100ns: u64,
+    ) {
+        let cx = self.cx as usize;
+        let cy = self.cy as usize;
+        let uv_h = cy / 2;
+        if y.len() < y_stride * cy || uv.len() < uv_stride * uv_h || y_stride < cx || uv_stride < cx
+        {
+            return;
+        }
+
+        let hdr = self.header();
+        let inc = hdr.write_idx.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let slot = (inc as usize) % 3;
+        let off = self.offsets[slot];
+
+        unsafe {
+            let ts_ptr = self.base.add(off) as *mut u64;
+            ptr::write_unaligned(ts_ptr, timestamp_100ns);
+
+            let dst_y = self.base.add(off + FRAME_HEADER_SIZE);
+            let dst_uv = dst_y.add(cx * cy);
+
+            if y_stride == cx {
+                ptr::copy_nonoverlapping(y.as_ptr(), dst_y, cx * cy);
+            } else {
+                for row in 0..cy {
+                    ptr::copy_nonoverlapping(
+                        y.as_ptr().add(row * y_stride),
+                        dst_y.add(row * cx),
+                        cx,
+                    );
+                }
+            }
+
+            if uv_stride == cx {
+                ptr::copy_nonoverlapping(uv.as_ptr(), dst_uv, cx * uv_h);
+            } else {
+                for row in 0..uv_h {
+                    ptr::copy_nonoverlapping(
+                        uv.as_ptr().add(row * uv_stride),
+                        dst_uv.add(row * cx),
+                        cx,
+                    );
+                }
+            }
+        }
+
+        std::sync::atomic::fence(Ordering::Release);
+        hdr.read_idx.store(inc, Ordering::Release);
+        hdr.state.store(SHARED_QUEUE_STATE_READY, Ordering::Release);
+    }
+
+    fn write_standby(&mut self) {
+        let cx = self.cx as usize;
+        let cy = self.cy as usize;
+        let y = vec![16u8; cx * cy];
+        let uv = vec![128u8; cx * (cy / 2)];
+        self.write_nv12(&y, cx, &uv, cx, gettime_100ns());
+    }
+}
+
+impl Drop for VideoQueueWriter {
+    fn drop(&mut self) {
+        unsafe {
+            self.header()
+                .state
+                .store(SHARED_QUEUE_STATE_STOPPING, Ordering::Release);
+            win32::UnmapViewOfFile(self.base.cast());
+            win32::CloseHandle(self.handle);
+        }
+    }
+}
+
+// ============================================================================
+// Dynamic Windows 11 Media Foundation Virtual Camera Bridge (`awacast-mf-vcam.dll`)
+// ============================================================================
+struct MfVcamLib {
+    module: win32::HMODULE,
+    is_supported_fn: unsafe extern "C" fn() -> i32,
+    start_fn: unsafe extern "C" fn(*const u16) -> i32,
+    stop_fn: unsafe extern "C" fn(),
+}
+
+unsafe impl Send for MfVcamLib {}
+
+impl MfVcamLib {
+    fn load() -> Option<Self> {
+        let dll_path = resource_path("awacast-mf-vcam.dll");
+        if !dll_path.is_file() {
+            return None;
+        }
+        let wpath = wide_null(&dll_path.to_string_lossy());
+        unsafe {
+            let module = win32::LoadLibraryW(wpath.as_ptr());
+            if module.is_null() {
+                return None;
+            }
+            let p_sup = win32::GetProcAddress(module, c"awacast_mf_vcam_is_supported".as_ptr());
+            let p_start = win32::GetProcAddress(module, c"awacast_mf_vcam_start".as_ptr());
+            let p_stop = win32::GetProcAddress(module, c"awacast_mf_vcam_stop".as_ptr());
+            if p_sup.is_null() || p_start.is_null() || p_stop.is_null() {
+                win32::FreeLibrary(module);
+                return None;
+            }
+            Some(Self {
+                module,
+                is_supported_fn: std::mem::transmute(p_sup),
+                start_fn: std::mem::transmute(p_start),
+                stop_fn: std::mem::transmute(p_stop),
+            })
+        }
+    }
+
+    fn is_supported(&self) -> bool {
+        unsafe { (self.is_supported_fn)() != 0 }
+    }
+
+    fn start(&self, friendly_name: &str) -> Result<(), String> {
+        let wname = wide_null(friendly_name);
+        let hr = unsafe { (self.start_fn)(wname.as_ptr()) };
+        if hr == 0 {
+            Ok(())
+        } else {
+            Err(format!("MFCreateVirtualCamera failed (hr=0x{:08X})", hr as u32))
+        }
+    }
+
+    fn stop(&self) {
+        unsafe { (self.stop_fn)() };
+    }
+}
+
+impl Drop for MfVcamLib {
+    fn drop(&mut self) {
+        self.stop();
+        unsafe {
+            win32::FreeLibrary(self.module);
+        }
+    }
+}
+
+// ============================================================================
+// Public Virtual Camera State & Backend Selection
+// ============================================================================
+const BACKEND_MODE_AUTO: u8 = 0;
+const BACKEND_MODE_MF: u8 = 1;
+const BACKEND_MODE_DSHOW: u8 = 2;
+
+static BACKEND_MODE: AtomicU8 = AtomicU8::new(BACKEND_MODE_AUTO);
+static ACTIVE_BACKEND_IS_MF: AtomicBool = AtomicBool::new(false);
+
 static CAM_RUNNING: AtomicBool = AtomicBool::new(false);
-/// The user wants a virtual camera. Separate from `CAM_RUNNING`, which only
-/// becomes true once softcam actually handed us a camera object: conflating the
-/// two is what let the UI report "started" while `scCreateCamera` was failing.
 static CAM_WANTED: AtomicBool = AtomicBool::new(false);
 static CAM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CAM_CLIENT_CONNECTED: AtomicBool = AtomicBool::new(false);
+static CAM_CLIENT_RAW: AtomicBool = AtomicBool::new(false);
 static CAM_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static CAM_LIFECYCLE: Mutex<()> = Mutex::new(());
+static CAM_CREATE_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
 #[derive(Clone, Copy, PartialEq)]
 struct CamConfig {
     width: u32,
@@ -21,89 +422,114 @@ struct CamConfig {
     fps_tenths: u32,
 }
 static ACTIVE_CAM_CONFIG: Mutex<Option<CamConfig>> = Mutex::new(None);
-static CAM_LIFECYCLE: Mutex<()> = Mutex::new(());
-/// Why the last `scCreateCamera` failed, if it did. Surfaced through
-/// `cam_status` so the failure is visible instead of silent.
-static CAM_CREATE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
-/// Toggleable instant wakeup (Condvar) vs legacy 5 ms polling, for A/B measurement.
 static VC_CONDVAR_WAKEUP: AtomicBool = AtomicBool::new(true);
 static VC_HANDOFF_MS_BITS: AtomicU32 = AtomicU32::new(0);
 static VC_DROPPED_OVERWRITES: AtomicU64 = AtomicU64::new(0);
 
-/// How long a real frame keeps being re-sent when the phone feed goes quiet,
-/// before the "no phone feed" card takes over.
 const REAL_FRAME_STALE_AFTER: Duration = Duration::from_secs(2);
-/// A real frame is only re-sent once the feed is this late (normal 30 fps
-/// arrives every ~33 ms, so this never fires on a healthy stream).
-const REPEAT_REAL_FRAME_AFTER: Duration = Duration::from_millis(100);
-/// How often the idle card is re-sent while there is no feed at all.
-const IDLE_CARD_INTERVAL: Duration = Duration::from_millis(33);
-/// How long to keep retrying `scCreateCamera` before reporting failure.
-const CAM_CREATE_TIMEOUT: Duration = Duration::from_secs(6);
-const CAM_CREATE_RETRY: Duration = Duration::from_millis(120);
-/// How long a consumer stays "attached" after softcam last saw it.
-///
-/// softcam derives `connected()` from a receiver heartbeat that the DirectShow
-/// filter bumps every 20 ms, judged dead after 500 ms of silence
-/// (`FrameBuffer::WATCHDOG_TIMEOUT`). A receiver whose graph is paused, or that
-/// is re-enumerating the device, goes silent for longer than that, so the raw
-/// signal flickers on a sub-second rhythm. Believing every flicker means
-/// dropping frames — and telling the client to stop pulling from the phone —
-/// while somebody is in fact watching. Hold the last sighting instead.
 const CONSUMER_HOLD: Duration = Duration::from_secs(3);
-/// How long a brand new instance reports a consumer it cannot possibly see yet.
-///
-/// A receiver that was attached to the previous instance is still holding the
-/// *old* shared memory section: softcam names that section with a fixed string,
-/// so recreating the camera orphans every existing receiver, and it stays
-/// orphaned until the consuming application reopens the device. Nothing in the
-/// new section reveals it, so assume one is there for a moment and keep the
-/// feed alive while it reopens.
-const CONSUMER_REOPEN_GRACE: Duration = Duration::from_secs(6);
 
-/// softcam rejects any dimension that is not a multiple of four, and so does
-/// every DirectShow consumer downstream of it.
 fn align4(value: u32) -> u32 {
     (value.clamp(4, 16384) / 4) * 4
 }
 
+pub fn win11_mf_supported() -> bool {
+    if !is_windows_11_or_greater() {
+        return false;
+    }
+    MfVcamLib::load().map(|l| l.is_supported()).unwrap_or(false)
+}
+
+pub fn backend_mode_str() -> &'static str {
+    match BACKEND_MODE.load(Ordering::Relaxed) {
+        BACKEND_MODE_MF => "mf",
+        BACKEND_MODE_DSHOW => "dshow",
+        _ => "auto",
+    }
+}
+
+pub fn set_backend_mode(mode: &str) {
+    let v = match mode.to_ascii_lowercase().as_str() {
+        "mf" | "media_foundation" | "win11" => BACKEND_MODE_MF,
+        "dshow" | "directshow" => BACKEND_MODE_DSHOW,
+        _ => BACKEND_MODE_AUTO,
+    };
+    let prev = BACKEND_MODE.swap(v, Ordering::SeqCst);
+    if prev != v && CAM_WANTED.load(Ordering::Acquire) {
+        let cfg_opt = *ACTIVE_CAM_CONFIG.lock().unwrap();
+        if let Some(cfg) = cfg_opt {
+            init_cam(
+                false,
+                cfg.height,
+                cfg.width,
+                Some(cfg.rotation),
+                Some(cfg.fps_tenths as f32 / 10.0),
+            );
+            init_cam(
+                true,
+                cfg.height,
+                cfg.width,
+                Some(cfg.rotation),
+                Some(cfg.fps_tenths as f32 / 10.0),
+            );
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 pub struct CamStatus {
-    /// A softcam instance exists and the frame loop is running.
     running: bool,
-    /// A camera application currently has the device open.
     connected: bool,
     width: u32,
     height: u32,
     rotation: u32,
     fps: f32,
+    backend: &'static str,
+    backend_mode: &'static str,
+    win11_mf_supported: bool,
     error: Option<String>,
 }
 
 pub fn cam_status() -> CamStatus {
     let config = *ACTIVE_CAM_CONFIG.lock().unwrap();
+    let active_backend = if CAM_RUNNING.load(Ordering::Acquire) {
+        if ACTIVE_BACKEND_IS_MF.load(Ordering::Relaxed) {
+            "mf"
+        } else {
+            "dshow"
+        }
+    } else if BACKEND_MODE.load(Ordering::Relaxed) == BACKEND_MODE_DSHOW {
+        "dshow"
+    } else if win11_mf_supported() {
+        "mf"
+    } else {
+        "dshow"
+    };
     CamStatus {
         running: CAM_RUNNING.load(Ordering::Acquire),
-        // The raw observation, not the smoothed one: this field is shown to the
-        // user as "an application has it open", which should not be padded.
         connected: CAM_CLIENT_RAW.load(Ordering::Relaxed),
         width: config.map_or(0, |c| c.width),
         height: config.map_or(0, |c| c.height),
         rotation: config.map_or(0, |c| c.rotation),
         fps: config.map_or(0.0, |c| c.fps_tenths as f32 / 10.0),
+        backend: active_backend,
+        backend_mode: backend_mode_str(),
+        win11_mf_supported: win11_mf_supported(),
         error: CAM_CREATE_ERROR.lock().unwrap().clone(),
     }
 }
 
-/// What sender.rs hands off, depending on which source it read from.
-/// MJPEG frames arrive already-encoded and still need a JPEG decode here.
-/// RTSP frames arrive already-decoded (by ffmpeg) and go straight to softcam.
-/// Both carry their real size, because the phone's stream and the virtual
-/// camera's resolution are now allowed to differ (portrait camera, or a camera
-/// smaller than the stream).
 pub enum IncomingFrame {
     Jpeg(Vec<u8>),
+    Nv12 {
+        y: Vec<u8>,
+        uv: Vec<u8>,
+        y_stride: u32,
+        uv_stride: u32,
+        width: u32,
+        height: u32,
+    },
     RawBgr {
         data: Vec<u8>,
         width: u32,
@@ -120,8 +546,8 @@ static LATEST_FRAME: Mutex<Option<StampedFrame>> = Mutex::new(None);
 static FRAME_READY_CV: Condvar = Condvar::new();
 
 pub fn set_condvar_wakeup(enabled: bool) {
-    VC_CONDVAR_WAKEUP.store(enabled, Ordering::Release);
-    FRAME_READY_CV.notify_one();
+    VC_CONDVAR_WAKEUP.store(enabled, Ordering::Relaxed);
+    FRAME_READY_CV.notify_all();
 }
 
 pub fn vc_handoff_ms() -> f32 {
@@ -133,210 +559,99 @@ pub fn vc_dropped_overwrites() -> u64 {
 }
 
 pub fn reset_vc_latency_stats() {
-    VC_HANDOFF_MS_BITS.store(0.0_f32.to_bits(), Ordering::Relaxed);
+    VC_HANDOFF_MS_BITS.store(0, Ordering::Relaxed);
     VC_DROPPED_OVERWRITES.store(0, Ordering::Relaxed);
 }
 
 pub fn is_cam_running() -> bool {
-    CAM_RUNNING.load(Ordering::Relaxed)
-}
-
-pub fn cam_client_connected() -> bool {
-    if !CAM_RUNNING.load(Ordering::Relaxed) {
-        return false;
-    }
-    // Softcam reports client presence from the camera handle; the loop owns
-    // that handle, so publish its latest observation atomically. This is the
-    // smoothed value — see `CONSUMER_HOLD` — because the caller uses it to
-    // decide whether to keep the phone streaming at all.
-    CAM_CLIENT_CONNECTED.load(Ordering::Relaxed)
-}
-
-pub fn set_cam_active(active: bool) {
-    CAM_ACTIVE.store(active, Ordering::Relaxed);
+    CAM_RUNNING.load(Ordering::Acquire)
 }
 
 pub fn is_cam_active() -> bool {
-    CAM_ACTIVE.load(Ordering::Relaxed)
+    CAM_ACTIVE.load(Ordering::Acquire)
 }
 
-static CAM_CLIENT_CONNECTED: AtomicBool = AtomicBool::new(false);
-/// The last raw `scIsConnected` answer, without the hold window applied.
-static CAM_CLIENT_RAW: AtomicBool = AtomicBool::new(false);
-
-#[link(name = "softcam")]
-unsafe extern "system" {
-    fn scCreateCamera(width: i32, height: i32, frame_rate: f32) -> *mut c_void;
-    fn scIsConnected(camera: *mut c_void) -> bool;
-    fn scWaitForConnection(camera: *mut c_void, timeout_sec: f32) -> bool;
-    fn scSendFrame(camera: *mut c_void, image_data: *const u8);
-    fn scDeleteCamera(camera: *mut c_void) -> bool;
+pub fn set_cam_active(active: bool) {
+    CAM_ACTIVE.store(active, Ordering::Release);
+    if !active {
+        *LATEST_FRAME.lock().unwrap() = None;
+    }
+    FRAME_READY_CV.notify_one();
 }
 
-/// Called by sender.rs whenever it has a new frame ready, in whichever
-/// form its source naturally produces. Overwrites rather than queues.
+pub fn cam_client_connected() -> bool {
+    CAM_RUNNING.load(Ordering::Acquire)
+}
+
 pub fn push_frame(frame: IncomingFrame) {
-    let mut guard = LATEST_FRAME.lock().unwrap();
-    if guard.is_some() {
+    let mut slot = LATEST_FRAME.lock().unwrap();
+    if slot.is_some() {
         VC_DROPPED_OVERWRITES.fetch_add(1, Ordering::Relaxed);
     }
-    *guard = Some(StampedFrame {
+    *slot = Some(StampedFrame {
         frame,
         pushed_at: Instant::now(),
     });
+    drop(slot);
     if VC_CONDVAR_WAKEUP.load(Ordering::Relaxed) {
         FRAME_READY_CV.notify_one();
     }
 }
 
-/// Decodes a JPEG into `out` as BGR, growing `out` when the phone's size
-/// changes, and returns the decoded size. The size is the phone's, which is not
-/// necessarily the camera's: the caller fits it into the camera buffer
-/// afterwards.
-///
-/// The buffer is owned by the caller because allocating a 1080p BGR frame per
-/// picture (6 MB, plus zune's own output) costs ~700 MB/s of allocation at
-/// 60 fps. `decode_into` writes straight into the reused buffer.
-fn decode_jpeg_to_bgr(jpeg_bytes: &[u8], out: &mut Vec<u8>) -> Option<(u32, u32)> {
-    let mut decoder = JpegDecoder::new(jpeg_bytes);
-    decoder.decode_headers().ok()?;
-    let (dec_w, dec_h) = decoder.dimensions()?;
-    if dec_w == 0 || dec_h == 0 {
-        return None;
-    }
-    // Grayscale or CMYK JPEGs would not be three bytes per pixel; the BGR swap
-    // below would silently smear the channels, so refuse them.
-    let needed = decoder.output_buffer_size()?;
-    if needed != dec_w * dec_h * 3 {
-        return None;
-    }
-    if out.len() != needed {
-        out.resize(needed, 0);
-    }
-    decoder.decode_into(out).ok()?;
-
-    // zune writes RGB; softcam wants BGR. Swapping in place avoids a second
-    // full-frame pass over a separate buffer.
-    for chunk in out.chunks_exact_mut(3) {
-        chunk.swap(0, 2);
+fn rgb_or_bgr_to_nv12(src: &[u8], width: usize, height: usize, is_bgr: bool) -> (Vec<u8>, Vec<u8>) {
+    let y_size = width * height;
+    let mut y_plane = vec![16u8; y_size];
+    let mut uv_plane = vec![128u8; width * (height / 2)];
+    if src.len() < y_size * 3 {
+        return (y_plane, uv_plane);
     }
 
-    Some((dec_w as u32, dec_h as u32))
-}
-
-// Small embedded 5x7 font keeps the idle card self-contained and available
-// even when the phone is disconnected or the stream has failed.
-fn glyph(c: u8) -> [u8; 7] {
-    match c {
-        b'A' => [14, 17, 17, 31, 17, 17, 17],
-        b'B' => [30, 17, 17, 30, 17, 17, 30],
-        b'C' => [14, 17, 16, 16, 16, 17, 14],
-        b'D' => [30, 17, 17, 17, 17, 17, 30],
-        b'E' => [31, 16, 16, 30, 16, 16, 31],
-        b'F' => [31, 16, 16, 30, 16, 16, 16],
-        b'G' => [14, 17, 16, 23, 17, 17, 15],
-        b'H' => [17, 17, 17, 31, 17, 17, 17],
-        b'I' => [14, 4, 4, 4, 4, 4, 14],
-        b'J' => [7, 2, 2, 2, 18, 18, 12],
-        b'K' => [17, 18, 20, 24, 20, 18, 17],
-        b'L' => [16, 16, 16, 16, 16, 16, 31],
-        b'M' => [17, 27, 21, 21, 17, 17, 17],
-        b'N' => [17, 25, 21, 19, 17, 17, 17],
-        b'O' => [14, 17, 17, 17, 17, 17, 14],
-        b'P' => [30, 17, 17, 30, 16, 16, 16],
-        b'Q' => [14, 17, 17, 17, 21, 18, 13],
-        b'R' => [30, 17, 17, 30, 20, 18, 17],
-        b'S' => [15, 16, 16, 14, 1, 1, 30],
-        b'T' => [31, 4, 4, 4, 4, 4, 4],
-        b'U' => [17, 17, 17, 17, 17, 17, 14],
-        b'V' => [17, 17, 17, 17, 17, 10, 4],
-        b'W' => [17, 17, 17, 21, 21, 21, 10],
-        b'X' => [17, 17, 10, 4, 10, 17, 17],
-        b'Y' => [17, 17, 10, 4, 4, 4, 4],
-        b'Z' => [31, 1, 2, 4, 8, 16, 31],
-        b'0' => [14, 17, 19, 21, 25, 17, 14],
-        b'1' => [4, 12, 4, 4, 4, 4, 14],
-        b'2' => [14, 17, 1, 2, 4, 8, 31],
-        b'3' => [30, 1, 1, 14, 1, 1, 30],
-        b'4' => [2, 6, 10, 18, 31, 2, 2],
-        b'5' => [31, 16, 16, 30, 1, 1, 30],
-        b'6' => [14, 16, 16, 30, 17, 17, 14],
-        b'7' => [31, 1, 2, 4, 8, 8, 8],
-        b'8' => [14, 17, 17, 14, 17, 17, 14],
-        b'9' => [14, 17, 17, 15, 1, 1, 14],
-        b'-' => [0, 0, 0, 31, 0, 0, 0],
-        b':' => [0, 4, 4, 0, 4, 4, 0],
-        b'.' => [0, 0, 0, 0, 0, 12, 12],
-        _ => [0; 7],
-    }
-}
-
-fn draw_text(
-    frame: &mut [u8],
-    width: u32,
-    height: u32,
-    text: &str,
-    scale: u32,
-    y: u32,
-    color: [u8; 3],
-) {
-    let char_w = 6 * scale;
-    let text_w = text.len() as u32 * char_w - scale;
-    let mut x = width.saturating_sub(text_w) / 2;
-    for c in text.bytes() {
-        for (gy, row) in glyph(c.to_ascii_uppercase()).iter().enumerate() {
-            for gx in 0..5 {
-                if row & (1 << (4 - gx)) != 0 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            let px = x + gx * scale + sx;
-                            let py = y + gy as u32 * scale + sy;
-                            if px < width && py < height {
-                                let i = ((py * width + px) * 3) as usize;
-                                frame[i..i + 3].copy_from_slice(&color);
-                            }
-                        }
-                    }
-                }
+    for row in 0..height {
+        let src_row = &src[row * width * 3..(row + 1) * width * 3];
+        let y_row = &mut y_plane[row * width..(row + 1) * width];
+        for col in 0..width {
+            let p = col * 3;
+            let (r, g, b) = if is_bgr {
+                (src_row[p + 2] as i32, src_row[p + 1] as i32, src_row[p] as i32)
+            } else {
+                (src_row[p] as i32, src_row[p + 1] as i32, src_row[p + 2] as i32)
+            };
+            let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            y_row[col] = y.clamp(0, 255) as u8;
+            if (row & 1) == 0 && (col & 1) == 0 {
+                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                let uv_idx = (row / 2) * width + col;
+                uv_plane[uv_idx] = u.clamp(0, 255) as u8;
+                uv_plane[uv_idx + 1] = v.clamp(0, 255) as u8;
             }
         }
-        x += char_w;
     }
+    (y_plane, uv_plane)
 }
 
-fn idle_frame(width: u32, height: u32, active: bool) -> Vec<u8> {
-    let mut frame = vec![0x18; (width * height * 3) as usize];
-    for y in height / 2 - ((height / 5).min(70))..height / 2 + ((height / 5).min(70)) {
-        for x in width / 10..width - width / 10 {
-            let i = ((y * width + x) * 3) as usize;
-            frame[i..i + 3].copy_from_slice(&[27, 31, 43]);
-        }
+fn decode_jpeg_to_nv12(jpeg: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u32, u32)> {
+    let mut decoder = JpegDecoder::new(jpeg);
+    let rgb = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let w = align4(info.width as u32) as usize;
+    let h = align4(info.height as u32) as usize;
+    if w == 0 || h == 0 || rgb.len() < (info.width as usize) * (info.height as usize) * 3 {
+        return None;
     }
-    let scale = (width.min(height) / 180).clamp(1, 5);
-    let (title, subtitle) = if active {
-        ("VIRTUAL CAM ACTIVE", "CONNECTING...")
+    if w == info.width as usize && h == info.height as usize {
+        let (y, uv) = rgb_or_bgr_to_nv12(&rgb, w, h, false);
+        Some((y, uv, w as u32, h as u32))
     } else {
-        ("VIRTUAL CAM IS TURNED OFF IN CLIENT", "CONNECT PHONE IN AWC")
-    };
-    draw_text(
-        &mut frame,
-        width,
-        height,
-        title,
-        scale,
-        height / 2 - 8 * scale,
-        [220, 225, 238],
-    );
-    draw_text(
-        &mut frame,
-        width,
-        height,
-        subtitle,
-        scale,
-        height / 2 + 2 * scale,
-        [130, 165, 230],
-    );
-    frame
+        let mut cropped = vec![0u8; w * h * 3];
+        let src_stride = (info.width as usize) * 3;
+        for row in 0..h {
+            cropped[row * w * 3..(row + 1) * w * 3]
+                .copy_from_slice(&rgb[row * src_stride..row * src_stride + w * 3]);
+        }
+        let (y, uv) = rgb_or_bgr_to_nv12(&cropped, w, h, false);
+        Some((y, uv, w as u32, h as u32))
+    }
 }
 
 pub fn init_cam(
@@ -346,337 +661,237 @@ pub fn init_cam(
     rotation: Option<u32>,
     fps: Option<f32>,
 ) {
-    let _lifecycle = CAM_LIFECYCLE.lock().unwrap();
-    let rotation = rotation.unwrap_or(0) % 360;
-    let frame_rate = fps
-        .filter(|f| f.is_finite() && *f > 0.0)
-        .unwrap_or(60.0)
-        .clamp(1.0, 240.0);
-    // softcam refuses dimensions that are not a multiple of four, and would
-    // simply hand back a null camera.
+    let _guard = CAM_LIFECYCLE.lock().unwrap();
     let width = align4(width);
     let height = align4(height);
-    let desired = CamConfig {
+    let rotation = rotation.unwrap_or(0) % 360;
+    let fps_val = fps.unwrap_or(30.0).clamp(5.0, 120.0);
+    let fps_tenths = (fps_val * 10.0).round() as u32;
+    let new_cfg = CamConfig {
         width,
         height,
         rotation,
-        fps_tenths: (frame_rate * 10.0).round() as u32,
+        fps_tenths,
     };
-    println!(
-        "Cam Init {} ({}x{} @ {:.1} fps, rot {})",
-        on, width, height, frame_rate, rotation
-    );
 
-    if on {
-        if CAM_WANTED.load(Ordering::Acquire)
-            && *ACTIVE_CAM_CONFIG.lock().unwrap() == Some(desired)
-        {
+    if !on {
+        CAM_WANTED.store(false, Ordering::Release);
+        CAM_RUNNING.store(false, Ordering::Release);
+        FRAME_READY_CV.notify_all();
+        if let Some(handle) = CAM_THREAD.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        *ACTIVE_CAM_CONFIG.lock().unwrap() = None;
+        CAM_CLIENT_CONNECTED.store(false, Ordering::Relaxed);
+        CAM_CLIENT_RAW.store(false, Ordering::Relaxed);
+        ACTIVE_BACKEND_IS_MF.store(false, Ordering::Relaxed);
+        return;
+    }
+
+    let same_cfg = *ACTIVE_CAM_CONFIG.lock().unwrap() == Some(new_cfg);
+    if same_cfg && CAM_RUNNING.load(Ordering::Acquire) {
+        return;
+    }
+
+    CAM_RUNNING.store(false, Ordering::Release);
+    FRAME_READY_CV.notify_all();
+    if let Some(handle) = CAM_THREAD.lock().unwrap().take() {
+        let _ = handle.join();
+    }
+
+    CAM_WANTED.store(true, Ordering::Release);
+    *ACTIVE_CAM_CONFIG.lock().unwrap() = Some(new_cfg);
+    *CAM_CREATE_ERROR.lock().unwrap() = None;
+
+    let interval_100ns = (10_000_000.0 / (fps_val as f64)).round() as u64;
+    let handle = thread::Builder::new()
+        .name("awacast-vcam".into())
+        .spawn(move || run_vcam_worker(width, height, interval_100ns))
+        .expect("spawn awacast-vcam thread");
+    *CAM_THREAD.lock().unwrap() = Some(handle);
+}
+
+fn run_vcam_worker(init_w: u32, init_h: u32, interval_100ns: u64) {
+    let mut writer: Option<VideoQueueWriter> = match VideoQueueWriter::create(init_w, init_h, interval_100ns) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            *CAM_CREATE_ERROR.lock().unwrap() = Some(e);
+            CAM_RUNNING.store(false, Ordering::Release);
             return;
         }
-        // Stop any running camera first so rapid shape/FPS changes cannot race.
-        CAM_WANTED.store(false, Ordering::Release);
-        FRAME_READY_CV.notify_all();
-        if let Some(handle) = CAM_THREAD.lock().unwrap().take() {
-            let _ = handle.join();
+    };
+    writer.as_mut().unwrap().write_standby();
+
+    let mode = BACKEND_MODE.load(Ordering::Relaxed);
+    let want_mf =
+        mode == BACKEND_MODE_MF || (mode == BACKEND_MODE_AUTO && is_windows_11_or_greater());
+    let mut mf_lib: Option<MfVcamLib> = None;
+    if want_mf {
+        if let Some(lib) = MfVcamLib::load() {
+            if lib.is_supported() {
+                match lib.start("AwaCast Virtual Camera") {
+                    Ok(()) => {
+                        ACTIVE_BACKEND_IS_MF.store(true, Ordering::Relaxed);
+                        mf_lib = Some(lib);
+                        println!("vcam: started Windows 11 Media Foundation virtual camera (NV12)");
+                    }
+                    Err(err) => {
+                        println!(
+                            "vcam: MF virtual camera start failed ({err}) — falling back to DirectShow"
+                        );
+                        ACTIVE_BACKEND_IS_MF.store(false, Ordering::Relaxed);
+                    }
+                }
+            } else {
+                ACTIVE_BACKEND_IS_MF.store(false, Ordering::Relaxed);
+            }
+        } else {
+            ACTIVE_BACKEND_IS_MF.store(false, Ordering::Relaxed);
         }
-        *ACTIVE_CAM_CONFIG.lock().unwrap() = Some(desired);
-        CAM_WANTED.store(true, Ordering::Release);
-        let handle = std::thread::spawn(move || {
-            start_cam(height, width, rotation, frame_rate);
-        });
-        *CAM_THREAD.lock().unwrap() = Some(handle);
     } else {
-        CAM_WANTED.store(false, Ordering::Release);
-        FRAME_READY_CV.notify_all();
-        if let Some(handle) = CAM_THREAD.lock().unwrap().take() {
-            let _ = handle.join();
-        }
-        *ACTIVE_CAM_CONFIG.lock().unwrap() = None;
-        *CAM_CREATE_ERROR.lock().unwrap() = None;
+        ACTIVE_BACKEND_IS_MF.store(false, Ordering::Relaxed);
     }
-}
 
-/// Creates the softcam instance, retrying while another handle to its shared
-/// memory is still open.
-///
-/// softcam keeps a single instance per session behind one fixed named shared
-/// memory section, and `CreateFileMapping` fails while *any* handle to it
-/// remains open. Deleting our instance closes only our handle: a camera
-/// application that has not yet noticed the sender went away still holds one,
-/// and it only lets go after the sender watchdog times out. Because changing
-/// the resolution or the orientation means delete-then-create, the create can
-/// land inside that window and fail. Retrying for a few seconds recovers
-/// instead of leaving the user with no camera and a UI that claims otherwise.
-/// Which other programs currently have our `softcam.dll` mapped.
-///
-/// A DirectShow filter is loaded into the address space of every application
-/// that opens the device, so this answers two questions at once: who is
-/// watching our camera, and — when an install fails with "Error opening file
-/// for writing" — who is holding the DLL. NVIDIA Broadcast is the usual
-/// culprit: it enumerates capture devices at startup and keeps ours open.
-///
-/// `Get-Process` answers it without a Toolhelp dependency, but modules are
-/// matched by name alone, so a different vendor's `softcam.dll` would be
-/// blamed for our problem. Filtering on the install directory keeps the
-/// accusation honest.
-fn softcam_holders() -> Vec<String> {
-    let Ok(own_dir) = std::env::current_exe() else {
-        return Vec::new();
-    };
-    let Some(own_dir) = own_dir.parent() else {
-        return Vec::new();
-    };
-    let own_exe = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.file_stem().map(|n| n.to_string_lossy().to_lowercase()));
-
-    // Ask PowerShell for the ones that really mapped *our* DLL. The quoting is
-    // awkward but this is a failure path that runs at most once per attempt.
-    // The pattern is deliberately loose: softcam is registered with a `\\?\`
-    // verbatim prefix, so an exact prefix match would miss the real path.
-    let tag = own_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "AWC".to_string());
-    let script = format!(
-        "Get-Process -ErrorAction SilentlyContinue | ForEach-Object {{ \
-           try {{ if ($_.Modules | Where-Object {{ $_.ModuleName -eq 'softcam.dll' -and \
-           $_.FileName -like '*{tag}*' }}) {{ $_.ProcessName }} }} catch {{}} }} | \
-         Sort-Object -Unique"
-    );
-    let output = {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                &script,
-            ])
-            // A GUI process would otherwise flash a console window every time
-            // the create fails.
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-    };
-    let Ok(output) = output else {
-        return Vec::new();
-    };
-
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        // Our own process has the DLL mapped by definition; naming it would be
-        // absurd advice ("close AWC to let AWC create a camera").
-        .filter(|name| own_exe.as_deref() != Some(&name.to_lowercase()))
-        .map(|name| format!("{name}.exe"))
-        .collect()
-}
-
-fn create_camera(width: u32, height: u32, frame_rate: f32) -> Option<*mut c_void> {
-    let deadline = Instant::now() + CAM_CREATE_TIMEOUT;
-    let mut attempts = 0u32;
-    loop {
-        let cam = unsafe { scCreateCamera(width as i32, height as i32, frame_rate) };
-        if !cam.is_null() {
-            *CAM_CREATE_ERROR.lock().unwrap() = None;
-            return Some(cam);
-        }
-        attempts += 1;
-        if !CAM_WANTED.load(Ordering::Acquire) {
-            return None;
-        }
-        if Instant::now() >= deadline {
-            // Naming the offender matters: "close the software that is using
-            // it" is unactionable when the software is a tray app the user
-            // forgot was running, and softcam's single-instance rule means one
-            // such app blocks us forever, not for a moment.
-            let holders = softcam_holders();
-            let message = if holders.is_empty() {
-                format!(
-                    "softcam 拒绝了 {width}×{height}（重试 {attempts} 次）：另一个虚拟摄像头实例仍被占用，请关掉正在使用它的软件后重试"
-                )
-            } else {
-                format!(
-                    "softcam 拒绝了 {width}×{height}（重试 {attempts} 次）：{} 正占用虚拟摄像头，关掉它后重试",
-                    holders.join("、")
-                )
-            };
-            eprintln!("softcam: {message}");
-            *CAM_CREATE_ERROR.lock().unwrap() = Some(message);
-            return None;
-        }
-        std::thread::sleep(CAM_CREATE_RETRY);
-    }
-}
-
-fn start_cam(height: u32, width: u32, rotation: u32, frame_rate: f32) {
-    println!(
-        "Cam loop started ({}x{} @ {:.1} fps, rotation {rotation})",
-        width, height, frame_rate
-    );
-
-    let Some(cam) = create_camera(width, height, frame_rate) else {
-        CAM_RUNNING.store(false, Ordering::Release);
-        *ACTIVE_CAM_CONFIG.lock().unwrap() = None;
-        return;
-    };
     CAM_RUNNING.store(true, Ordering::Release);
+    let mut last_hb = writer.as_ref().unwrap().heartbeat();
+    let mut last_hb_change = Instant::now() - CONSUMER_HOLD;
+    let mut last_real_frame = Instant::now() - REAL_FRAME_STALE_AFTER;
 
-    // Allocated once, reused for every frame regardless of which branch
-    // below fills it — this is the "no per-frame alloc" rule from above.
-    let mut bgr_scratch = vec![0u8; (width * height * 3) as usize];
-    // Reused JPEG decode target, so MJPEG mode does not allocate per frame.
-    let mut decode_buf: Vec<u8> = Vec::new();
-
-    let inactive_frame = idle_frame(width, height, false);
-    let active_frame = idle_frame(width, height, true);
-    let mut last_frame_at = Instant::now();
-    let mut last_real_frame_at: Option<Instant> = None;
-    let mut connected = false;
-    let created_at = Instant::now();
-    let mut last_consumer_at: Option<Instant> = None;
-    while CAM_WANTED.load(Ordering::Acquire) {
-        let raw = unsafe { scIsConnected(cam) };
-        if raw {
-            last_consumer_at = Some(Instant::now());
-        }
-        // Keep feeding for a moment after the last sighting, and for a moment
-        // after (re)creating the instance, because both gaps are expected and
-        // neither means the user stopped watching.
-        let now_connected = raw
-            || last_consumer_at.is_some_and(|at| at.elapsed() < CONSUMER_HOLD)
-            || created_at.elapsed() < CONSUMER_REOPEN_GRACE;
-        CAM_CLIENT_RAW.store(raw, Ordering::Relaxed);
-        let just_connected = now_connected && !connected;
-        if just_connected {
-            println!("softcam: client connected");
-        }
-        if !now_connected && connected {
-            println!("softcam: client disconnected");
-        }
-        connected = now_connected;
-        CAM_CLIENT_CONNECTED.store(now_connected, Ordering::Relaxed);
-        if just_connected {
-            // Make the first frame (idle card or last video frame) go out right away.
-            last_frame_at = Instant::now()
-                .checked_sub(REPEAT_REAL_FRAME_AFTER)
-                .unwrap_or_else(Instant::now);
-        }
-        if !now_connected {
-            let guard = LATEST_FRAME.lock().unwrap();
-            let (mut guard, _) = FRAME_READY_CV
-                .wait_timeout(guard, Duration::from_millis(20))
-                .unwrap();
-            guard.take();
-            continue;
-        }
-        let stamped = if VC_CONDVAR_WAKEUP.load(Ordering::Relaxed) {
-            let mut guard = LATEST_FRAME.lock().unwrap();
-            if guard.is_none() {
-                guard = FRAME_READY_CV
-                    .wait_timeout(guard, Duration::from_millis(20))
-                    .unwrap()
-                    .0;
-            }
-            guard.take()
-        } else {
-            LATEST_FRAME.lock().unwrap().take()
-        };
-        let Some(stamped) = stamped else {
-            // No new frame from the phone. `bgr_scratch` always holds the last
-            // real frame (both branches below leave it that way), so a short
-            // gap keeps showing video; only a long gap falls back to the card.
-            let showing_real_frame =
-                last_real_frame_at.is_some_and(|at| at.elapsed() < REAL_FRAME_STALE_AFTER);
-            let repeat_after = if showing_real_frame {
-                // Only repeat when the feed is genuinely late, not on normal
-                // jitter, so a steady stream never gets duplicate frames.
-                REPEAT_REAL_FRAME_AFTER
-            } else {
-                IDLE_CARD_INTERVAL
-            };
-            if last_frame_at.elapsed() >= repeat_after {
-                let output = if showing_real_frame {
-                    bgr_scratch.as_slice()
-                } else if CAM_ACTIVE.load(Ordering::Relaxed) {
-                    active_frame.as_slice()
+    while CAM_RUNNING.load(Ordering::Acquire) {
+        let item = {
+            let mut slot = LATEST_FRAME.lock().unwrap();
+            if slot.is_none() {
+                if VC_CONDVAR_WAKEUP.load(Ordering::Relaxed) {
+                    let (g, _) = FRAME_READY_CV
+                        .wait_timeout(slot, Duration::from_millis(33))
+                        .unwrap();
+                    slot = g;
                 } else {
-                    inactive_frame.as_slice()
-                };
-                unsafe { scSendFrame(cam, output.as_ptr()) };
-                last_frame_at = Instant::now();
+                    drop(slot);
+                    thread::sleep(Duration::from_millis(5));
+                    slot = LATEST_FRAME.lock().unwrap();
+                }
             }
-            if !VC_CONDVAR_WAKEUP.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(5));
-            }
-            continue;
+            slot.take()
         };
 
-        let handoff_ms = stamped.pushed_at.elapsed().as_secs_f32() * 1000.0;
-        let prev_handoff = f32::from_bits(VC_HANDOFF_MS_BITS.load(Ordering::Relaxed));
-        let smoothed = if prev_handoff == 0.0 {
-            handoff_ms
-        } else {
-            prev_handoff * 0.85 + handoff_ms * 0.15
-        };
-        VC_HANDOFF_MS_BITS.store(smoothed.to_bits(), Ordering::Relaxed);
+        let Some(w_ref) = writer.as_ref() else { break };
+        let cur_hb = w_ref.heartbeat();
+        if cur_hb != last_hb {
+            last_hb = cur_hb;
+            last_hb_change = Instant::now();
+        }
+        let connected = last_hb_change.elapsed() <= CONSUMER_HOLD;
+        CAM_CLIENT_RAW.store(connected, Ordering::Relaxed);
+        CAM_CLIENT_CONNECTED.store(connected, Ordering::Relaxed);
 
-        match stamped.frame {
-            IncomingFrame::Jpeg(jpeg_bytes) => {
-                let Some((src_w, src_h)) = decode_jpeg_to_bgr(&jpeg_bytes, &mut decode_buf) else {
-                    continue;
-                };
-                // The phone's JPEG is whatever size it captured; the camera may
-                // have been started at a different (or portrait) resolution.
-                if !crate::fit::transform_bgr(
-                    &decode_buf,
-                    src_w as usize,
-                    src_h as usize,
-                    &mut bgr_scratch,
-                    width as usize,
-                    height as usize,
-                    rotation,
-                ) {
-                    continue;
+        if let Some(stamped) = item {
+            let handoff_ms = stamped.pushed_at.elapsed().as_secs_f32() * 1000.0;
+            VC_HANDOFF_MS_BITS.store(handoff_ms.to_bits(), Ordering::Relaxed);
+
+            match stamped.frame {
+                IncomingFrame::Nv12 {
+                    y,
+                    uv,
+                    y_stride,
+                    uv_stride,
+                    width,
+                    height,
+                } => {
+                    let aw = align4(width);
+                    let ah = align4(height);
+                    let need_recreate = writer
+                        .as_ref()
+                        .map(|w| aw != w.cx || ah != w.cy)
+                        .unwrap_or(true);
+                    if aw >= 16 && ah >= 16 && need_recreate {
+                        writer = None;
+                        match VideoQueueWriter::create(aw, ah, interval_100ns) {
+                            Ok(nw) => {
+                                last_hb = nw.heartbeat();
+                                writer = Some(nw);
+                            }
+                            Err(e) => {
+                                *CAM_CREATE_ERROR.lock().unwrap() = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if aw >= 16 && ah >= 16 {
+                        if let Some(w_mut) = writer.as_mut() {
+                            w_mut.write_nv12(
+                                &y,
+                                y_stride as usize,
+                                &uv,
+                                uv_stride as usize,
+                                gettime_100ns(),
+                            );
+                            last_real_frame = Instant::now();
+                        }
+                    }
                 }
-                crate::flip::flip_in_place(&mut bgr_scratch, width as usize, height as usize);
-                unsafe { scSendFrame(cam, bgr_scratch.as_ptr()) };
-                last_frame_at = Instant::now();
-                last_real_frame_at = Some(last_frame_at);
+                IncomingFrame::Jpeg(jpeg) => {
+                    if let Some((y, uv, w, h)) = decode_jpeg_to_nv12(&jpeg) {
+                        let need_recreate = writer
+                            .as_ref()
+                            .map(|wr| w != wr.cx || h != wr.cy)
+                            .unwrap_or(true);
+                        if need_recreate {
+                            writer = None;
+                            if let Ok(nw) = VideoQueueWriter::create(w, h, interval_100ns) {
+                                last_hb = nw.heartbeat();
+                                writer = Some(nw);
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Some(w_mut) = writer.as_mut() {
+                            w_mut.write_nv12(&y, w as usize, &uv, w as usize, gettime_100ns());
+                            last_real_frame = Instant::now();
+                        }
+                    }
+                }
+                IncomingFrame::RawBgr {
+                    data,
+                    width,
+                    height,
+                } => {
+                    let aw = align4(width);
+                    let ah = align4(height);
+                    if aw >= 16 && ah >= 16 && data.len() >= (aw as usize) * (ah as usize) * 3 {
+                        let need_recreate = writer
+                            .as_ref()
+                            .map(|wr| aw != wr.cx || ah != wr.cy)
+                            .unwrap_or(true);
+                        if need_recreate {
+                            writer = None;
+                            if let Ok(nw) = VideoQueueWriter::create(aw, ah, interval_100ns) {
+                                last_hb = nw.heartbeat();
+                                writer = Some(nw);
+                            } else {
+                                break;
+                            }
+                        }
+                        let (y, uv) = rgb_or_bgr_to_nv12(&data, aw as usize, ah as usize, true);
+                        if let Some(w_mut) = writer.as_mut() {
+                            w_mut.write_nv12(&y, aw as usize, &uv, aw as usize, gettime_100ns());
+                            last_real_frame = Instant::now();
+                        }
+                    }
+                }
             }
-            IncomingFrame::RawBgr {
-                data,
-                width: src_w,
-                height: src_h,
-            } => {
-                // Already decoded upstream (ffmpeg) — only the fit is left.
-                if !crate::fit::transform_bgr(
-                    &data,
-                    src_w as usize,
-                    src_h as usize,
-                    &mut bgr_scratch,
-                    width as usize,
-                    height as usize,
-                    rotation,
-                ) {
-                    continue;
-                }
-                crate::flip::flip_in_place(&mut bgr_scratch, width as usize, height as usize);
-                unsafe { scSendFrame(cam, bgr_scratch.as_ptr()) };
-                last_frame_at = Instant::now();
-                last_real_frame_at = Some(last_frame_at);
+        } else if last_real_frame.elapsed() > REAL_FRAME_STALE_AFTER {
+            if let Some(w_mut) = writer.as_mut() {
+                w_mut.write_standby();
             }
         }
     }
 
-    unsafe { scDeleteCamera(cam) };
-    CAM_CLIENT_CONNECTED.store(false, Ordering::Relaxed);
+    drop(mf_lib);
+    drop(writer);
+    ACTIVE_BACKEND_IS_MF.store(false, Ordering::Relaxed);
     CAM_CLIENT_RAW.store(false, Ordering::Relaxed);
-    CAM_RUNNING.store(false, Ordering::Release);
+    CAM_CLIENT_CONNECTED.store(false, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -687,11 +902,20 @@ mod tests {
     fn align4_and_fit_support_1440p() {
         assert_eq!(align4(2560), 2560);
         assert_eq!(align4(1440), 1440);
-        // Verify 1440p destination buffer works end-to-end with fit::transform_bgr.
         let src = vec![42u8; 64 * 36 * 3];
         let mut dst = vec![0u8; 2560 * 1440 * 3];
         assert!(crate::fit::transform_bgr(&src, 64, 36, &mut dst, 2560, 1440, 0));
         assert_eq!(dst[0], 42);
+    }
+
+    #[test]
+    fn nv12_queue_writer_creates_and_writes_planes() {
+        let mut q = VideoQueueWriter::create(320, 180, 333_333).expect("create AwaCastVideoQueue");
+        let y = vec![100u8; 320 * 180];
+        let uv = vec![128u8; 320 * 90];
+        q.write_nv12(&y, 320, &uv, 320, 12345);
+        assert_eq!(q.header().state.load(Ordering::Acquire), SHARED_QUEUE_STATE_READY);
+        assert_eq!(q.header().read_idx.load(Ordering::Acquire), 1);
     }
 
     #[test]
@@ -707,7 +931,10 @@ mod tests {
                     let item = if use_cv {
                         let mut g = LATEST_FRAME.lock().unwrap();
                         if g.is_none() {
-                            g = FRAME_READY_CV.wait_timeout(g, Duration::from_millis(20)).unwrap().0;
+                            g = FRAME_READY_CV
+                                .wait_timeout(g, Duration::from_millis(20))
+                                .unwrap()
+                                .0;
                         }
                         g.take()
                     } else {
@@ -726,8 +953,11 @@ mod tests {
 
             for _ in 0..30 {
                 thread::sleep(Duration::from_millis(16));
-                push_frame(IncomingFrame::RawBgr {
-                    data: Vec::new(),
+                push_frame(IncomingFrame::Nv12 {
+                    y: Vec::new(),
+                    uv: Vec::new(),
+                    y_stride: 0,
+                    uv_stride: 0,
                     width: 0,
                     height: 0,
                 });

@@ -146,10 +146,13 @@ if(EXISTS "${AWC_MEDIAMTX_DIR}/LICENSE")
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}/mediamtx" COMPONENT Runtime)
 endif()
 
-if(EXISTS "${AWC_THIRD_PARTY_DIR}/softcam/softcam.dll")
-  install(FILES "${AWC_THIRD_PARTY_DIR}/softcam/softcam.dll"
-    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
-endif()
+# Build & install native NV12 virtual camera backends (DirectShow + Windows 11 Media Foundation)
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../native/dshow-vcam" awacast_dshow_vcam)
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../native/mf-vcam" awacast_mf_vcam)
+
+install(TARGETS awacast-dshow-vcam awacast-mf-vcam
+  RUNTIME DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
+
 if(EXISTS "${AWC_THIRD_PARTY_DIR}/adb/adb.exe")
   install(DIRECTORY "${AWC_THIRD_PARTY_DIR}/adb"
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)

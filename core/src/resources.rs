@@ -17,10 +17,6 @@ pub fn resource_path(rel: &str) -> PathBuf {
             if direct.exists() {
                 return direct;
             }
-            let softcam = tp.join("softcam").join(rel);
-            if softcam.exists() {
-                return softcam;
-            }
         }
     }
     candidate

@@ -54,8 +54,8 @@ SetCompressorDictSize 64
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
-LangString DESC_SecCore ${LANG_SIMPCHINESE} "安装 AwaCast 主程序、FFmpeg 9.1 运行时、MediaMTX 极速收流网关、ADB 工具并注册 Softcam 虚拟摄像头驱动。"
-LangString DESC_SecCore ${LANG_ENGLISH} "Install AwaCast, FFmpeg 9.1 runtime, MediaMTX ingest gateway, ADB tools, and register Softcam virtual camera driver."
+LangString DESC_SecCore ${LANG_SIMPCHINESE} "安装 AwaCast 主程序、FFmpeg 9.1 运行时、MediaMTX 极速收流网关、ADB 工具并注册 DirectShow + Win11 原生虚拟摄像头组件。"
+LangString DESC_SecCore ${LANG_ENGLISH} "Install AwaCast, FFmpeg 9.1 runtime, MediaMTX ingest gateway, ADB tools, and register DirectShow + Win11 Media Foundation virtual camera components."
 LangString DESC_SecFirewall ${LANG_SIMPCHINESE} "为 mediamtx.exe 添加专用网络 Windows 防火墙入站放行规则，确保手机端 SRT / WebRTC (WHIP) UDP 媒体流不被拦截。"
 LangString DESC_SecFirewall ${LANG_ENGLISH} "Add Windows Firewall inbound allow rule (Private profile) for mediamtx.exe so phone SRT / WebRTC (WHIP) UDP media is not blocked."
 LangString DESC_SecDesktop ${LANG_SIMPCHINESE} "在桌面创建 AwaCast 快捷方式。"
@@ -87,9 +87,11 @@ Section "$(NAME_SecCore)" SecCore
   SetOutPath "$INSTDIR"
   File /r "${RELEASE_DIR}\*.*"
 
-  ; Register bundled Softcam DirectShow virtual camera filter
-  IfFileExists "$INSTDIR\softcam.dll" 0 +2
-    nsExec::ExecToLog 'regsvr32 /s "$INSTDIR\softcam.dll"'
+  ; Register bundled DirectShow & Windows 11 Media Foundation virtual camera COM servers
+  IfFileExists "$INSTDIR\awacast-dshow-vcam.dll" 0 +2
+    nsExec::ExecToLog 'regsvr32 /s "$INSTDIR\awacast-dshow-vcam.dll"'
+  IfFileExists "$INSTDIR\awacast-mf-vcam.dll" 0 +2
+    nsExec::ExecToLog 'regsvr32 /s "$INSTDIR\awacast-mf-vcam.dll"'
 
   ; Start Menu shortcuts
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
@@ -134,9 +136,11 @@ Section "Uninstall"
   nsExec::ExecToLog 'taskkill /F /IM awacast-core.exe'
   nsExec::ExecToLog 'taskkill /F /IM mediamtx.exe'
 
-  ; Unregister Softcam virtual camera & remove firewall rule
-  IfFileExists "$INSTDIR\softcam.dll" 0 +2
-    nsExec::ExecToLog 'regsvr32 /u /s "$INSTDIR\softcam.dll"'
+  ; Unregister virtual camera COM servers & remove firewall rule
+  IfFileExists "$INSTDIR\awacast-dshow-vcam.dll" 0 +2
+    nsExec::ExecToLog 'regsvr32 /u /s "$INSTDIR\awacast-dshow-vcam.dll"'
+  IfFileExists "$INSTDIR\awacast-mf-vcam.dll" 0 +2
+    nsExec::ExecToLog 'regsvr32 /u /s "$INSTDIR\awacast-mf-vcam.dll"'
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="${FW_RULE_NAME}"'
 
   ; Remove shortcuts, registry keys, and install directory

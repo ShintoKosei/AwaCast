@@ -19,7 +19,7 @@
 ## 核心特性
 
 - **本地点对点传输**：基于 GPL-3.0 开源，所有音视频流与控制信令均在本地局域网或 USB 通道内点对点传输，无外部服务器依赖与遥测数据采集。
-- **原生高帧率零拷贝预览**：桌面端采用 FFmpeg 硬件解码（D3D11VA / CUDA）与 Win32 三缓冲命名共享内存（Shared Memory），通过 Flutter 原生 `Texture` 直接渲染上屏，规避 MJPEG 二次编解码开销并支持 120fps+ 实时监看。
+- **原生高帧率零拷贝预览与双架构虚拟摄像头**：桌面端采用 FFmpeg 硬件解码（D3D11VA / CUDA）与 Win32 三缓冲命名共享内存（Shared Memory），预览直出 Flutter 原生 `Texture` 支持 120fps+ 实时监看；虚拟摄像头支持 **NV12 零转换直出**，Windows 11 默认启用原生 `MFCreateVirtualCamera`（Media Foundation），Windows 10 自动回退 DirectShow 后端（亦可在设置中手动切换）。
 - **低延迟 WASAPI 音频与音画同步**：支持独立的 Windows WASAPI 音频设备输出路由（可直接对接 VB-Cable 等虚拟声卡），提供 20 ms 音频缓冲预设、硬件输出延迟校准与动态音画同步（A/V Sync）补偿。
 - **高刷屏幕采集与桌面端相机远控**：支持最高 1440p 120fps `MediaProjection` 屏幕采集；摄像头模式下支持电脑端远程控制（前后摄切换、闪光灯、曝光补偿、点按测光与对焦），移动端配备非线性阻尼变焦刻度盘及多画幅比例裁切（`1:1`、`4:3`、`16:9`、全屏）。
 - **多协议接入与设备自动发现**：支持 `_awacast._tcp` mDNS 局域网自动发现与一键 `adb forward` / `adb reverse` 端口转发；内置 MediaMTX 服务，同时兼容主动拉流（RTSP / MJPEG）与推流接收（SRT / RTMP / WHIP）。
@@ -63,7 +63,7 @@
 │  Android App (android/ · nl.awa.cast)│ ────────────────────────────────────────────────► │  Rust Core (core/ · awacast-core)         │
 │  • Kotlin + Compose (Miuix / M3E)   │   RTSP / MJPEG / SRT / RTMP / WHIP + HTTP /ctl    │  • FFmpeg 9.1 HW Decode (D3D11VA/CUDA)    │
 │  • CameraX + RootEncoder + WebRTC   │ ◄──────────────────────────────────────────────── │  • WASAPI Audio + A/V Sync + ADB Manager  │
-│  • MediaProjection Screen Capture   │                                                   │  • MediaMTX Sidecar + Softcam Virtual Cam │
+│  • MediaProjection Screen Capture   │                                                   │  • MediaMTX Sidecar + NV12 MF/DShow VCam│
 └─────────────────────────────────────┘                                                   └─────────────────────┬─────────────────────┘
                                                                                                                 │ Win32 Named SHM (RGBA32)
                                                                                                                 │ + Localhost JSON API
@@ -81,11 +81,10 @@
 
 ## 从源码构建
 
-### 克隆仓库（含子模块）
+### 克隆仓库
 ```powershell
-git clone --recurse-submodules https://github.com/ShintoKosei/AwaCast.git
+git clone https://github.com/ShintoKosei/AwaCast.git
 ```
-若已克隆仓库，可执行 `git submodule update --init --recursive` 拉取子模块。
 
 ### 环境要求
 - **Android 端**：JDK 21，Android SDK（API 37.1）
@@ -95,8 +94,8 @@ git clone --recurse-submodules https://github.com/ShintoKosei/AwaCast.git
 大体积第三方二进制默认不纳入 Git 跟踪。全新克隆仓库构建桌面端前请按需准备：
 1. **FFmpeg 9.1 & libclang**：配置环境变量 `FFMPEG_DIR`（指向含 `bin/`、`include/`、`lib/` 的 FFmpeg 9.1 shared 目录）与 `LIBCLANG_PATH`（供 `bindgen` 使用）。
 2. **MediaMTX**：运行 `.\scripts\fetch-mediamtx.ps1` 自动下载 `third_party/mediamtx/mediamtx.exe` 及许可证文件。
-3. **Softcam 虚拟摄像头**：将 [tshino/softcam](https://github.com/tshino/softcam) 的 x64 构建产物 `softcam.dll` 与 `softcam.lib` 放入 `third_party/softcam/`。
-4. **ADB Platform-Tools**：从 Android SDK `platform-tools` 复制 `adb.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll` 至 `third_party/adb/`。
+3. **ADB Platform-Tools**：从 Android SDK `platform-tools` 复制 `adb.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll` 至 `third_party/adb/`。
+> 虚拟摄像头组件（`native/dshow-vcam` 与 `native/mf-vcam`）随桌面端 CMake 自动编译，无需额外手动下载。
 
 ### 1. 构建 Android APK（`nl.awa.cast`）
 ```powershell
@@ -127,7 +126,7 @@ flutter build windows --release
 .\scripts\build-desktop-release.ps1
 ```
 产物输出至 `dist/`：
-- `AwaCast-Desktop-win64-setup.exe`（NSIS 安装包，自动注册 Softcam 虚拟摄像头与可选本地防火墙规则）
+- `AwaCast-Desktop-win64-setup.exe`（NSIS 安装包，自动注册 DirectShow 与 Win11 MF 虚拟摄像头及可选本地防火墙规则）
 - `AwaCast-Desktop-win64-portable.zip`（免安装独立便携包）
 
 ---
@@ -135,7 +134,7 @@ flutter build windows --release
 ## 隐私与安全声明
 
 - **纯本地点对点传输**：AwaCast 仅通过局域网 Wi-Fi 或 USB（ADB）在您的 Android 设备与 Windows 电脑之间直接传输音视频流，不连接任何外部云服务器，不收集遥测统计，也不上传任何个人数据。
-- **干净安装与卸载**：Windows 安装程序仅打包核心客户端、FFmpeg 运行时、MediaMTX 收流网关、ADB 工具集及开源 Softcam 虚拟摄像头滤镜。执行卸载程序时会完整注销虚拟摄像头驱动、移除本地防火墙规则并清理全部应用文件。
+- **干净安装与卸载**：Windows 安装程序仅打包核心客户端、FFmpeg 运行时、MediaMTX 收流网关、ADB 工具集及开源 DirectShow / Windows 11 Media Foundation 虚拟摄像头组件。执行卸载程序时会完整注销虚拟摄像头 COM 组件、移除本地防火墙规则并清理全部应用文件。
 
 ---
 
@@ -144,7 +143,7 @@ flutter build windows --release
 本项目使用了以下开源项目：
 
 - [soubhagyajit/Android-Webcam-Project](https://github.com/soubhagyajit/Android-Webcam-Project) — 上游基础项目参考
-- [tshino/softcam](https://github.com/tshino/softcam) — Windows DirectShow 虚拟摄像头实现（MIT）
+- [obsproject/obs-studio](https://github.com/obsproject/obs-studio) — NV12 共享内存环形队列与缩放器参考（GPL-2.0-or-later）
 - [bluenviron/mediamtx](https://github.com/bluenviron/mediamtx) — 多协议流媒体收流网关（MIT）
 - [FFmpeg](https://ffmpeg.org/) — 音视频解封装与硬件加速解码（LGPL / GPL）
 - [pedroSG94/RootEncoder](https://github.com/pedroSG94/RootEncoder) — Android 端音视频编码与推流引擎（Apache-2.0）

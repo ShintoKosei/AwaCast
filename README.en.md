@@ -19,7 +19,7 @@ Turn your Android device into a high-frame-rate Windows virtual camera, screen m
 ## Core Features
 
 - **Local Peer-to-Peer Transport**: Open-source under GPL-3.0. All media streams and control commands stay strictly within your local network or USB connection, with zero cloud relays or telemetry.
-- **Native 120fps+ Zero-Copy Preview**: Powered by FFmpeg hardware decoding (D3D11VA / CUDA) and triple-buffered Win32 Named Shared Memory rendered directly via Flutter's native `Texture`, avoiding MJPEG re-encoding overhead and supporting 120fps+ monitoring.
+- **Native 120fps+ Zero-Copy Preview & Dual Virtual Camera**: Powered by FFmpeg hardware decoding (D3D11VA / CUDA) and triple-buffered Win32 Named Shared Memory rendered directly via Flutter's native `Texture` at 120fps+. Virtual camera outputs **native zero-copy NV12** using Windows 11 `MFCreateVirtualCamera` (Media Foundation) by default with automatic DirectShow fallback on Windows 10 (and manual switching in Settings).
 - **Low-Latency WASAPI Audio & A/V Sync**: Dedicated Windows WASAPI output routing (compatible with virtual audio cables such as VB-Cable) featuring a 20 ms buffer preset, hardware output latency calibration, and dynamic A/V lip-sync compensation.
 - **High-Refresh Screen Capture & Remote Camera Control**: Supports up to 1440p 120fps `MediaProjection` screen capture. Camera mode provides desktop remote controls (lens switch, flash, exposure compensation, tap-to-focus/metering) alongside a non-linear optical-detent zoom dial and multi-aspect framing (`1:1`, `4:3`, `16:9`, Full).
 - **Multi-Protocol Transport & Auto-Discovery**: Supports `_awacast._tcp` mDNS LAN discovery and one-click `adb forward` / `adb reverse` port forwarding. Bundles MediaMTX to support both pull modes (RTSP / MJPEG) and push ingest (SRT / RTMP / WHIP).
@@ -63,7 +63,7 @@ Turn your Android device into a high-frame-rate Windows virtual camera, screen m
 │  Android App (android/ · nl.awa.cast)│ ────────────────────────────────────────────────► │  Rust Core (core/ · awacast-core)         │
 │  • Kotlin + Compose (Miuix / M3E)   │   RTSP / MJPEG / SRT / RTMP / WHIP + HTTP /ctl    │  • FFmpeg 9.1 HW Decode (D3D11VA/CUDA)    │
 │  • CameraX + RootEncoder + WebRTC   │ ◄──────────────────────────────────────────────── │  • WASAPI Audio + A/V Sync + ADB Manager  │
-│  • MediaProjection Screen Capture   │                                                   │  • MediaMTX Sidecar + Softcam Virtual Cam │
+│  • MediaProjection Screen Capture   │                                                   │  • MediaMTX Sidecar + NV12 MF/DShow VCam│
 └─────────────────────────────────────┘                                                   └─────────────────────┬─────────────────────┘
                                                                                                                 │ Win32 Named SHM (RGBA32)
                                                                                                                 │ + Localhost JSON API
@@ -81,11 +81,10 @@ Turn your Android device into a high-frame-rate Windows virtual camera, screen m
 
 ## Build from Source
 
-### Clone Repository (with Submodules)
+### Clone Repository
 ```powershell
-git clone --recurse-submodules https://github.com/ShintoKosei/AwaCast.git
+git clone https://github.com/ShintoKosei/AwaCast.git
 ```
-If you already cloned the repository, run `git submodule update --init --recursive` to initialize submodules.
 
 ### Prerequisites
 - **Android**: JDK 21, Android SDK (API 37.1)
@@ -95,8 +94,8 @@ If you already cloned the repository, run `git submodule update --init --recursi
 Large third-party runtime binaries are excluded from Git. Before building the Windows desktop bundle on a fresh clone:
 1. **FFmpeg 9.1 & libclang**: Set `FFMPEG_DIR` (pointing to the FFmpeg 9.1 shared dev root containing `bin/`, `include/`, `lib/`) and `LIBCLANG_PATH` (for `bindgen`).
 2. **MediaMTX**: Run `.\scripts\fetch-mediamtx.ps1` to download `third_party/mediamtx/mediamtx.exe` and its license file.
-3. **Softcam Virtual Camera**: Place `softcam.dll` and `softcam.lib` (x64 build from [tshino/softcam](https://github.com/tshino/softcam)) into `third_party/softcam/`.
-4. **ADB Platform-Tools**: Copy `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbApi.dll` from Android SDK `platform-tools` into `third_party/adb/`.
+3. **ADB Platform-Tools**: Copy `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbApi.dll` from Android SDK `platform-tools` into `third_party/adb/`.
+> Both native virtual camera DLLs (`native/dshow-vcam` and `native/mf-vcam`) are built automatically via CMake during the Windows desktop build.
 
 ### 1. Build Android APK (`nl.awa.cast`)
 ```powershell
@@ -127,7 +126,7 @@ flutter build windows --release
 .\scripts\build-desktop-release.ps1
 ```
 Outputs in `dist/`:
-- `AwaCast-Desktop-win64-setup.exe` (NSIS installer, registers Softcam virtual camera & optional local firewall rule)
+- `AwaCast-Desktop-win64-setup.exe` (NSIS installer, registers DirectShow & Win11 MF virtual camera + optional local firewall rule)
 - `AwaCast-Desktop-win64-portable.zip` (self-contained portable bundle)
 
 ---
@@ -135,7 +134,7 @@ Outputs in `dist/`:
 ## Privacy & Security
 
 - **Local Peer-to-Peer Only**: AwaCast streams video and audio directly between your Android device and Windows PC over local Wi-Fi or USB (ADB). It does not connect to external cloud servers, collect analytics, or upload any personal data.
-- **Clean Installation & Removal**: The Windows installer bundles only the core application, FFmpeg runtime, MediaMTX ingest gateway, ADB platform-tools, and the open-source Softcam virtual camera filter. Running the uninstaller cleanly unregisters the virtual camera driver, removes the optional local firewall rule, and deletes all installed application files.
+- **Clean Installation & Removal**: The Windows installer bundles only the core application, FFmpeg runtime, MediaMTX ingest gateway, ADB platform-tools, and the open-source DirectShow / Windows 11 Media Foundation virtual camera components. Running the uninstaller cleanly unregisters both COM components, removes the optional local firewall rule, and deletes all installed application files.
 
 ---
 
@@ -144,7 +143,7 @@ Outputs in `dist/`:
 This project builds upon and incorporates the following open-source projects:
 
 - [soubhagyajit/Android-Webcam-Project](https://github.com/soubhagyajit/Android-Webcam-Project) — Upstream base project reference
-- [tshino/softcam](https://github.com/tshino/softcam) — Windows DirectShow virtual camera filter (MIT)
+- [obsproject/obs-studio](https://github.com/obsproject/obs-studio) — NV12 shared-memory ring queue & scaler reference (GPL-2.0-or-later)
 - [bluenviron/mediamtx](https://github.com/bluenviron/mediamtx) — Multi-protocol media ingest server (MIT)
 - [FFmpeg](https://ffmpeg.org/) — Media demuxing and hardware-accelerated decoding (LGPL / GPL)
 - [pedroSG94/RootEncoder](https://github.com/pedroSG94/RootEncoder) — Android media encoding and streaming engine (Apache-2.0)

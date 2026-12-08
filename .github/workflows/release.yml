@@ -23,8 +23,6 @@ jobs:
       version_num: ${{ steps.meta.outputs.version_num }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - name: Resolve release version
         id: meta
@@ -109,8 +107,6 @@ jobs:
     needs: [build-android]
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -136,7 +132,7 @@ jobs:
             'C:\Program Files (x86)\NSIS' | Out-File -FilePath $env:GITHUB_PATH -Append
           }
 
-      - name: Fetch FFmpeg, MediaMTX, ADB Platform-Tools & build Softcam submodule
+      - name: Fetch FFmpeg 9.1, MediaMTX & ADB Platform-Tools
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -165,18 +161,6 @@ jobs:
           foreach ($f in @('adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll')) {
             Copy-Item (Join-Path $adbTmp "platform-tools\$f") "third_party\adb\$f" -Force
           }
-
-          # 4. Build checked-out third_party/softcam submodule via MSBuild
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $msbuild = & $vswhere -latest -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
-          if (-not $msbuild) { throw 'MSBuild.exe not found on runner' }
-          & $msbuild 'third_party\softcam\softcam.sln' /m /p:Configuration=Release /p:Platform=x64 /t:softcam
-          if ($LASTEXITCODE -ne 0) { throw "MSBuild softcam failed ($LASTEXITCODE)" }
-          $dll = Get-ChildItem 'third_party\softcam' -Recurse -Filter 'softcam.dll' | Where-Object { $_.FullName -match 'x64\\Release' } | Select-Object -First 1
-          $lib = Get-ChildItem 'third_party\softcam' -Recurse -Filter 'softcam.lib' | Where-Object { $_.FullName -match 'x64\\Release' } | Select-Object -First 1
-          if (-not $dll -or -not $lib) { throw 'Built softcam.dll/softcam.lib not found under third_party\softcam\x64\Release' }
-          Copy-Item $dll.FullName 'third_party\softcam\softcam.dll' -Force
-          Copy-Item $lib.FullName 'third_party\softcam\softcam.lib' -Force
 
       - name: Stage 1 — Build Windows binaries (awacast-core & awacast-desktop)
         shell: pwsh
@@ -290,14 +274,14 @@ jobs:
 
             ### Highlights
             - **Dual-Mode Transport**: Active pull (`RTSP` / `MJPEG`) and built-in `MediaMTX` ingest (`SRT` / `RTMP` / `WebRTC WHIP`) with low-latency audio forwarding.
-            - **Native Zero-Copy Pipeline**: Hardware-accelerated decoding (`D3D11VA` / `CUDA`) + Win32 triple-buffered shared memory preview + DirectShow virtual camera (`Softcam`).
+            - **Native Zero-Copy Pipeline**: Hardware-accelerated decoding (`D3D11VA` / `CUDA`) + Win32 triple-buffered shared memory preview + native NV12 virtual camera (`Windows 11 Media Foundation` + `DirectShow`).
             - **Remote Camera Control**: Adjust lens, zoom, focus, exposure, and flashlight directly from the Windows desktop client.
             - **Local & Private**: Pure peer-to-peer over LAN or USB with zero telemetry or external server dependencies.
 
             ### Downloads
             | Package | Platform | Description |
             | :--- | :--- | :--- |
-            | `AwaCast-Desktop-win64-setup.exe` | Windows 10/11 (x64) | Standard installer (registers Softcam virtual camera & optional firewall rule) |
+            | `AwaCast-Desktop-win64-setup.exe` | Windows 10/11 (x64) | Standard installer (registers DirectShow & Win11 MF virtual camera + optional firewall rule) |
             | `AwaCast-Desktop-win64-portable.zip` | Windows 10/11 (x64) | Standalone portable archive (no installation required) |
             | `AwaCast-Android-${{ needs.build-android.outputs.version_tag }}.apk` | Android (`arm64-v8a`) | R8-optimized signed Android companion app |
             | `SHA256SUMS.txt` | All | SHA-256 checksums for all release artifacts |

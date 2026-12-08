@@ -303,6 +303,33 @@ class _SettingsPageState extends State<SettingsPage> {
           AdaptiveGroupCard(
             settings: settings,
             children: [
+              AdaptiveDropdownTile(
+                settings: settings,
+                title: zh ? '虚拟摄像头后端' : 'Virtual Camera Backend',
+                summary: zh
+                    ? '当前生效：${ctrl.camBackend == 'mf' ? 'Win11 Media Foundation (NV12)' : 'DirectShow (NV12)'}'
+                    : 'Active: ${ctrl.camBackend == 'mf' ? 'Win11 Media Foundation (NV12)' : 'DirectShow (NV12)'}',
+                selectedIndex: switch (ctrl.camBackendMode) {
+                  'mf' => 1,
+                  'dshow' => 2,
+                  _ => 0,
+                },
+                items: zh
+                    ? const [
+                        '自动 (Win11 原生优先)',
+                        'Windows 11 原生 (MF)',
+                        'DirectShow (通用 NV12)',
+                      ]
+                    : const [
+                        'Auto (Win11 Native First)',
+                        'Windows 11 Native (MF)',
+                        'DirectShow (NV12)',
+                      ],
+                onSelected: (i) {
+                  final mode = i == 1 ? 'mf' : (i == 2 ? 'dshow' : 'auto');
+                  ctrl.setCamBackendMode(mode);
+                },
+              ),
               AdaptiveArrowTile(
                 settings: settings,
                 title: s.registerDriver,

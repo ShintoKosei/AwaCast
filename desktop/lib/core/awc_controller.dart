@@ -134,6 +134,9 @@ class AwcController extends ChangeNotifier {
 
   // Virtual cam state
   bool camRunning = false;
+  String camBackend = 'dshow';
+  String camBackendMode = 'auto';
+  bool win11MfSupported = false;
   bool camClientConnected = false;
   bool camActive = true;
   String? camError;
@@ -390,6 +393,9 @@ class AwcController extends ChangeNotifier {
     if (cam != null) {
       camRunning = (cam['running'] as bool?) ?? false;
       camClientConnected = (cam['connected'] as bool?) ?? false;
+      camBackend = (cam['backend'] as String?) ?? camBackend;
+      camBackendMode = (cam['backend_mode'] as String?) ?? camBackendMode;
+      win11MfSupported = (cam['win11_mf_supported'] as bool?) ?? win11MfSupported;
       camError = cam['error'] as String?;
     }
     final stats = data['stats'] as Map<String, dynamic>?;
@@ -1195,6 +1201,19 @@ class AwcController extends ChangeNotifier {
     audioTargetBufferMs = ms.clamp(10.0, 600.0);
     notifyListeners();
     await _post('/api/audio/target_buffer', {'target_ms': audioTargetBufferMs});
+  }
+
+  Future<void> setCamBackendMode(String mode) async {
+    camBackendMode = mode;
+    notifyListeners();
+    final res = await _post('/api/cam/backend', {'mode': mode});
+    final cam = res?['cam'] as Map<String, dynamic>?;
+    if (cam != null) {
+      camBackend = (cam['backend'] as String?) ?? camBackend;
+      camBackendMode = (cam['backend_mode'] as String?) ?? camBackendMode;
+      win11MfSupported = (cam['win11_mf_supported'] as bool?) ?? win11MfSupported;
+      notifyListeners();
+    }
   }
 
   Future<String> registerDriver() async {

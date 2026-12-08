@@ -1,0 +1,8 @@
+EXPORTS
+    DllCanUnloadNow          PRIVATE
+    DllGetClassObject        PRIVATE
+    DllRegisterServer        PRIVATE
+    DllUnregisterServer      PRIVATE
+    awacast_mf_vcam_is_supported
+    awacast_mf_vcam_start
+    awacast_mf_vcam_stop

@@ -323,6 +323,11 @@ async fn dispatch(
             vc::set_cam_active(active);
             ("200 OK", json!({ "ok": true }))
         }
+        ("POST", "/api/cam/backend") => {
+            let mode = body["mode"].as_str().unwrap_or("auto");
+            vc::set_backend_mode(mode);
+            ("200 OK", json!({ "ok": true, "cam": vc::cam_status() }))
+        }
         ("POST", "/api/flip") => {
             let h = body["horizontal"].as_bool().unwrap_or(false);
             let v = body["vertical"].as_bool().unwrap_or(false);
@@ -445,14 +450,26 @@ async fn dispatch(
             ("200 OK", json!({ "ok": true, "target_buffer_ms": audio::audio_target_buffer_ms() }))
         }
         ("POST", "/api/driver/register") => {
-            let dll = resources::resource_path("softcam.dll");
-            let out = std::process::Command::new("regsvr32")
-                .args(["/s", &dll.to_string_lossy()])
-                .status();
-            match out {
-                Ok(st) if st.success() => ("200 OK", json!({ "ok": true })),
-                Ok(st) => ("500 Internal Server Error", json!({ "ok": false, "error": format!("regsvr32 exited with {st}") })),
-                Err(e) => ("500 Internal Server Error", json!({ "ok": false, "error": e.to_string() })),
+            let mut errors = Vec::new();
+            for name in ["awacast-dshow-vcam.dll", "awacast-mf-vcam.dll"] {
+                let dll = resources::resource_path(name);
+                if dll.is_file() {
+                    match std::process::Command::new("regsvr32")
+                        .args(["/s", &dll.to_string_lossy()])
+                        .status()
+                    {
+                        Ok(st) if st.success() => {}
+                        Ok(st) => errors.push(format!("{name}: regsvr32 exited with {st}")),
+                        Err(e) => errors.push(format!("{name}: {e}")),
+                    }
+                } else {
+                    errors.push(format!("{name} not found"));
+                }
+            }
+            if errors.is_empty() {
+                ("200 OK", json!({ "ok": true }))
+            } else {
+                ("500 Internal Server Error", json!({ "ok": false, "error": errors.join("; ") }))
             }
         }
         ("POST", "/api/shutdown") => {

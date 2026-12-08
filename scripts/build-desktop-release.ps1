@@ -15,7 +15,8 @@ $required = @(
     'awacast-desktop.exe',
     'awacast-core.exe',
     'flutter_windows.dll',
-    'softcam.dll',
+    'awacast-dshow-vcam.dll',
+    'awacast-mf-vcam.dll',
     'avcodec-63.dll',
     'avformat-63.dll',
     'avutil-61.dll',
@@ -91,6 +92,10 @@ if ($Stage -in @('all', 'package')) {
     # Package uses existing awacast-core.exe & awacast-desktop.exe in $releaseDir verbatim
     # (preserving any Authenticode signatures applied between -Stage build and -Stage package).
     Assert-ReleaseBundle
+
+    # Write one-click register/unregister helper scripts for Portable ZIP users
+    Set-Content -Path (Join-Path $releaseDir 'register-vcam.bat') -Encoding ASCII -Value "@echo off`r`nregsvr32 /s `"%~dp0awacast-dshow-vcam.dll`"`r`nregsvr32 /s `"%~dp0awacast-mf-vcam.dll`"`r`necho AwaCast Virtual Camera registered.`r`npause`r`n"
+    Set-Content -Path (Join-Path $releaseDir 'unregister-vcam.bat') -Encoding ASCII -Value "@echo off`r`nregsvr32 /u /s `"%~dp0awacast-dshow-vcam.dll`"`r`nregsvr32 /u /s `"%~dp0awacast-mf-vcam.dll`"`r`necho AwaCast Virtual Camera unregistered.`r`npause`r`n"
 
     # 6. Create Portable ZIP (maximum compression)
     $zipOut = Join-Path $distDir 'AwaCast-Desktop-win64-portable.zip'
