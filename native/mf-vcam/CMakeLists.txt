@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(awacast_mf_vcam LANGUAGES C CXX)
+project(awacast_mf_vcam VERSION 1.1.0 LANGUAGES C CXX)
 
 add_library(awacast-mf-vcam SHARED
     ../dshow-vcam/shared-memory-queue.h

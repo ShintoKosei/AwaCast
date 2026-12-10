@@ -27,11 +27,39 @@ async fn run_adb_timeout(args: &[&str], limit: Duration) -> Result<Output, Strin
 static FORWARDED_PORTS: Mutex<Option<HashMap<String, Vec<u16>>>> = Mutex::new(None);
 static REVERSED_PORTS: Mutex<Option<HashMap<String, Vec<u16>>>> = Mutex::new(None);
 
+const MIN_USER_PORT: u16 = 1024;
+const MAX_ADB_PORTS: usize = 4;
+
+/// Strictly validates an ADB device serial (`USB serial`, `emulator-5554`, or `host:port`)
+/// to prevent flag injection (leading `-`) and whitespace/control-character smuggling.
+pub fn validate_device_id(device_id: &str) -> Result<(), String> {
+    let id = device_id.trim();
+    if id.is_empty() {
+        return Err("missing ADB device_id".to_string());
+    }
+    if id.len() > 128 {
+        return Err("ADB device_id exceeds maximum length".to_string());
+    }
+    if id.starts_with('-') {
+        return Err("invalid ADB device_id: must not start with '-'".to_string());
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'-'))
+    {
+        return Err("invalid ADB device_id: contains disallowed characters".to_string());
+    }
+    Ok(())
+}
+
 pub fn normalize_forward_ports(ports: &[u16]) -> Vec<u16> {
     let mut out = Vec::new();
     for &p in ports {
-        if p > 0 && !out.contains(&p) {
+        if p >= MIN_USER_PORT && !out.contains(&p) {
             out.push(p);
+            if out.len() >= MAX_ADB_PORTS {
+                break;
+            }
         }
     }
     if out.is_empty() {
@@ -43,11 +71,25 @@ pub fn normalize_forward_ports(ports: &[u16]) -> Vec<u16> {
 pub fn normalize_reverse_ports(ports: &[u16]) -> Vec<u16> {
     let mut out = Vec::new();
     for &p in ports {
-        if p > 0 && !out.contains(&p) {
+        if p >= MIN_USER_PORT && !out.contains(&p) {
             out.push(p);
+            if out.len() >= MAX_ADB_PORTS {
+                break;
+            }
         }
     }
     out
+}
+
+async fn is_online_device(device_id: &str) -> bool {
+    let Ok(output) = run_adb_timeout(&["devices"], Duration::from_millis(1200)).await else {
+        return false;
+    };
+    let output_str = String::from_utf8_lossy(&output.stdout);
+    output_str.lines().skip(1).any(|line| {
+        let mut parts = line.split_whitespace();
+        parts.next() == Some(device_id) && parts.next() == Some("device")
+    })
 }
 
 #[derive(Clone, Serialize, Debug)]
@@ -104,6 +146,11 @@ pub async fn adb_connect_device(
     device_model: String,
     ports: Vec<u16>,
 ) -> Result<String, String> {
+    let device_id = device_id.trim().to_string();
+    validate_device_id(&device_id)?;
+    if !is_online_device(&device_id).await {
+        return Err(format!("ADB device '{device_id}' is not online or unauthorized"));
+    }
     // Clear any conflicting adb reverse rules on this device before setting up forward.
     let _ = clear_reverse(&device_id).await;
     let _ = run_adb_timeout(
@@ -157,6 +204,8 @@ pub async fn adb_disconnect_device(
     device_id: &str,
     device_model: &str,
 ) -> Result<String, String> {
+    let device_id = device_id.trim();
+    validate_device_id(device_id)?;
     let tracked = {
         let mut guard = FORWARDED_PORTS.lock().unwrap();
         guard
@@ -194,12 +243,14 @@ pub async fn adb_disconnect_device(
 }
 
 pub async fn reverse_ports(device_id: String, ports: Vec<u16>) -> Result<Vec<u16>, String> {
-    if device_id.trim().is_empty() {
-        return Err("missing ADB device_id".to_string());
+    let device_id = device_id.trim().to_string();
+    validate_device_id(&device_id)?;
+    if !is_online_device(&device_id).await {
+        return Err(format!("ADB device '{device_id}' is not online or unauthorized"));
     }
     let normalized = normalize_reverse_ports(&ports);
     if normalized.is_empty() {
-        return Err("no valid TCP ports specified for adb reverse".to_string());
+        return Err("no valid non-privileged TCP ports (1024-65535) specified for adb reverse".to_string());
     }
     let _ = clear_reverse(&device_id).await;
 
@@ -238,9 +289,11 @@ pub async fn reverse_ports(device_id: String, ports: Vec<u16>) -> Result<Vec<u16
 }
 
 pub async fn clear_reverse(device_id: &str) -> Result<String, String> {
-    if device_id.trim().is_empty() {
+    let device_id = device_id.trim();
+    if device_id.is_empty() {
         return Ok("no device specified".to_string());
     }
+    validate_device_id(device_id)?;
     let tracked = {
         let mut guard = REVERSED_PORTS.lock().unwrap();
         guard
@@ -289,6 +342,19 @@ pub async fn clear_all_reverses() {
     }
 }
 
+pub async fn clear_all_forwards() {
+    let device_ids: Vec<String> = {
+        let guard = FORWARDED_PORTS.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    for id in device_ids {
+        let _ = adb_disconnect_device(&id, "Android").await;
+    }
+}
+
 pub fn adb_kill_server() {
     let adb = get_file_path("adb/adb.exe");
     let _ = std::process::Command::new(adb).arg("kill-server").output();
@@ -300,26 +366,40 @@ fn get_file_path(file: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_forward_ports, normalize_reverse_ports};
+    use super::{normalize_forward_ports, normalize_reverse_ports, validate_device_id};
 
     #[test]
-    fn normalize_forward_ports_dedupes_and_defaults() {
+    fn normalize_forward_ports_dedupes_filters_privileged_and_caps() {
         assert_eq!(normalize_forward_ports(&[]), vec![8080, 8554]);
-        assert_eq!(normalize_forward_ports(&[0, 0]), vec![8080, 8554]);
+        assert_eq!(normalize_forward_ports(&[0, 22, 80, 443]), vec![8080, 8554]);
         assert_eq!(
-            normalize_forward_ports(&[8080, 8554, 8555, 8554, 0]),
-            vec![8080, 8554, 8555]
+            normalize_forward_ports(&[8080, 8554, 8555, 8554, 0, 9000, 9001]),
+            vec![8080, 8554, 8555, 9000]
         );
     }
 
     #[test]
-    fn normalize_reverse_ports_dedupes_and_filters_zero() {
+    fn normalize_reverse_ports_dedupes_filters_privileged_and_caps() {
         assert_eq!(normalize_reverse_ports(&[]), Vec::<u16>::new());
-        assert_eq!(normalize_reverse_ports(&[0, 0]), Vec::<u16>::new());
+        assert_eq!(normalize_reverse_ports(&[0, 22, 80]), Vec::<u16>::new());
         assert_eq!(
-            normalize_reverse_ports(&[1935, 8554, 1935, 0]),
-            vec![1935, 8554]
+            normalize_reverse_ports(&[1935, 8554, 1935, 0, 8889, 8890, 9999]),
+            vec![1935, 8554, 8889, 8890]
         );
+    }
+
+    #[test]
+    fn validate_device_id_rejects_flag_and_control_injection() {
+        assert!(validate_device_id("ABC123456").is_ok());
+        assert!(validate_device_id("emulator-5554").is_ok());
+        assert!(validate_device_id("192.168.1.50:5555").is_ok());
+        assert!(validate_device_id("").is_err());
+        assert!(validate_device_id("-H").is_err());
+        assert!(validate_device_id("--help").is_err());
+        assert!(validate_device_id("abc; calc").is_err());
+        assert!(validate_device_id("abc\nrm -rf").is_err());
+        assert!(validate_device_id("abc def").is_err());
+        assert!(validate_device_id(&"a".repeat(129)).is_err());
     }
 }
 

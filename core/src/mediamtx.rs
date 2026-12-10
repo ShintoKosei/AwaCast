@@ -65,6 +65,8 @@ pub struct ReceiverConfig {
     pub auth_user: String,
     #[serde(default)]
     pub auth_pass: String,
+    #[serde(default)]
+    pub bind_loopback_only: bool,
 }
 
 impl Default for ReceiverConfig {
@@ -81,6 +83,7 @@ impl Default for ReceiverConfig {
             srt_latency_ms: default_srt_latency_ms(),
             auth_user: String::new(),
             auth_pass: String::new(),
+            bind_loopback_only: false,
         }
     }
 }
@@ -112,6 +115,8 @@ pub struct ReceiverStatus {
     pub usb_push_url: Option<String>,
     pub active_port: u16,
     pub path: String,
+    pub auth_enabled: bool,
+    pub bind_loopback_only: bool,
     pub error: Option<String>,
 }
 
@@ -132,6 +137,12 @@ struct ActiveReceiver {
     publisher_connected: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
     monitor_handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for ActiveReceiver {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.config_file);
+    }
 }
 
 static ACTIVE_RECEIVER: Mutex<Option<ActiveReceiver>> = Mutex::new(None);
@@ -404,7 +415,112 @@ fn percent_encode(raw: &str) -> String {
 }
 
 fn yaml_escape(raw: &str) -> String {
-    raw.replace('\\', "\\\\").replace('"', "\\\"")
+    // YAML 1.2 double-quoted scalars are a strict superset of JSON strings;
+    // delegating to serde_json guarantees escaping of `\r`, `\n`, `\0`, `"`, `\`, and control chars.
+    let encoded = serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".to_string());
+    encoded[1..encoded.len() - 1].to_string()
+}
+
+fn validate_secret_field(field: &str, raw: &str, max_len: usize) -> Result<(), String> {
+    if raw.len() > max_len {
+        return Err(format!("{field} exceeds maximum length ({max_len})"));
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(format!("{field} must not contain control characters or newlines"));
+    }
+    Ok(())
+}
+
+pub fn validate_receiver_config(cfg: &ReceiverConfig) -> Result<(), String> {
+    let user = cfg.auth_user.trim();
+    let pass = cfg.auth_pass.as_str();
+    if user.is_empty() != pass.is_empty() {
+        return Err("auth_user and auth_pass must both be set or both be empty".to_string());
+    }
+    validate_secret_field("auth_user", user, 128)?;
+    validate_secret_field("auth_pass", pass, 128)?;
+    if !cfg.srt_passphrase.is_empty() {
+        validate_secret_field("srt_passphrase", &cfg.srt_passphrase, 79)?;
+        if cfg.srt_passphrase.len() < 10 {
+            return Err("srt_passphrase must be between 10 and 79 characters".to_string());
+        }
+    }
+    for (label, port) in [
+        ("rtsp_port", cfg.rtsp_port),
+        ("srt_port", cfg.srt_port),
+        ("rtmp_port", cfg.rtmp_port),
+        ("whip_port", cfg.whip_port),
+        ("whip_udp_port", cfg.whip_udp_port),
+    ] {
+        if port != 0 && port < 1024 {
+            return Err(format!("{label} must be in range 1024..=65535 (got {port})"));
+        }
+    }
+    Ok(())
+}
+
+fn private_runtime_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(local_app_data).join("AwaCast").join("runtime");
+        if fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    let dir = env::temp_dir().join("awacast-runtime");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn cleanup_orphan_config_files_in(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("awc-mediamtx-") && name.ends_with(".yml") {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn write_unique_config_file(api_port: u16, yaml: &str) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let dir = private_runtime_dir();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0u32..8 {
+        let candidate = dir.join(format!("awc-mediamtx-{pid}-{api_port}-{nanos:x}-{attempt}.yml"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                file.write_all(yaml.as_bytes()).map_err(|e| {
+                    let _ = fs::remove_file(&candidate);
+                    format!("failed to write MediaMTX config: {e}")
+                })?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create MediaMTX config: {e}")),
+        }
+    }
+    Err("failed to allocate unique MediaMTX config file".to_string())
 }
 
 /// Builds ready-to-copy push URLs for all 4 supported ingest protocols.
@@ -514,14 +630,32 @@ pub fn generate_mediamtx_yaml(cfg: &ReceiverConfig, api_port: u16, local_ip: &st
 
     let user = cfg.auth_user.trim();
     let pass = cfg.auth_pass.as_str();
-    let auth_users_block = if !user.is_empty() {
+    let has_auth = !user.is_empty() && !pass.is_empty();
+    let bind_prefix = if cfg.bind_loopback_only {
+        "127.0.0.1"
+    } else {
+        ""
+    };
+    // Internal RTSP loopback relay MUST NOT expose 0.0.0.0:8554 when another ingest protocol is active.
+    let rtsp_bind_prefix = if proto == "rtsp" && !cfg.bind_loopback_only {
+        ""
+    } else {
+        "127.0.0.1"
+    };
+    let publisher_ips = if cfg.bind_loopback_only {
+        "['127.0.0.1', '::1']"
+    } else {
+        "[]"
+    };
+
+    let auth_users_block = if has_auth {
         // Place authenticated publisher rule first so `adb reverse` (127.0.0.1)
         // with valid credentials matches publish, while localhost loopback reader/API
         // still works without credentials.
         format!(
             "  - user: \"{}\"\n\
              \x20   pass: \"{}\"\n\
-             \x20   ips: []\n\
+             \x20   ips: {publisher_ips}\n\
              \x20   permissions:\n\
              \x20     - action: publish\n\
              \x20       path: \"{}\"\n\
@@ -537,8 +671,23 @@ pub fn generate_mediamtx_yaml(cfg: &ReceiverConfig, api_port: u16, local_ip: &st
             yaml_escape(&path),
             yaml_escape(&path),
         )
+    } else if cfg.bind_loopback_only {
+        // Loopback-only mode without credentials: strictly restrict publish + read + api to localhost.
+        format!(
+            "  - user: any\n\
+             \x20   pass:\n\
+             \x20   ips: ['127.0.0.1', '::1']\n\
+             \x20   permissions:\n\
+             \x20     - action: publish\n\
+             \x20       path: \"{}\"\n\
+             \x20     - action: read\n\
+             \x20       path: \"{}\"\n\
+             \x20     - action: api\n",
+            yaml_escape(&path),
+            yaml_escape(&path),
+        )
     } else {
-        // Unauthenticated mode: grant localhost publish + read + api so `adb reverse`
+        // Unauthenticated LAN mode: grant localhost publish + read + api so `adb reverse`
         // (arriving from 127.0.0.1) is never shadowed by a read-only localhost rule.
         format!(
             "  - user: any\n\
@@ -584,17 +733,17 @@ pub fn generate_mediamtx_yaml(cfg: &ReceiverConfig, api_port: u16, local_ip: &st
          \n\
          rtsp: yes\n\
          rtspTransports: [udp, tcp]\n\
-         rtspAddress: :{rtsp_port}\n\
+         rtspAddress: {rtsp_bind_prefix}:{rtsp_port}\n\
          \n\
          rtmp: {enable_rtmp}\n\
-         rtmpAddress: :{rtmp_port}\n\
+         rtmpAddress: {bind_prefix}:{rtmp_port}\n\
          \n\
          srt: {enable_srt}\n\
-         srtAddress: :{srt_port}\n\
+         srtAddress: {bind_prefix}:{srt_port}\n\
          \n\
          webrtc: {enable_whip}\n\
-         webrtcAddress: :{whip_port}\n\
-         webrtcLocalUDPAddress: :{whip_udp_port}\n\
+         webrtcAddress: {bind_prefix}:{whip_port}\n\
+         webrtcLocalUDPAddress: {bind_prefix}:{whip_udp_port}\n\
          webrtcAdditionalHosts: {additional_hosts}\n\
          \n\
          authMethod: internal\n\
@@ -605,8 +754,10 @@ pub fn generate_mediamtx_yaml(cfg: &ReceiverConfig, api_port: u16, local_ip: &st
          \x20   record: no\n\
          {srt_pass_line}",
         api_port = api_port,
+        rtsp_bind_prefix = rtsp_bind_prefix,
         rtsp_port = cfg.rtsp_port,
         enable_rtmp = enable_rtmp,
+        bind_prefix = bind_prefix,
         rtmp_port = cfg.rtmp_port,
         enable_srt = enable_srt,
         srt_port = cfg.srt_port,
@@ -684,6 +835,8 @@ pub fn receiver_status() -> ReceiverStatus {
             usb_push_url: active.push_urls.usb_primary.clone(),
             active_port: active_protocol_port(&active.config),
             path: normalize_stream_path(&active.config.path),
+            auth_enabled: !active.config.auth_user.trim().is_empty() && !active.config.auth_pass.is_empty(),
+            bind_loopback_only: active.config.bind_loopback_only,
             error: err,
         }
     } else {
@@ -706,6 +859,8 @@ pub fn receiver_status() -> ReceiverStatus {
             usb_push_url: None,
             active_port: active_protocol_port(&default_cfg),
             path: normalize_stream_path(&default_cfg.path),
+            auth_enabled: false,
+            bind_loopback_only: false,
             error: LAST_ERROR.lock().unwrap().clone(),
         }
     }
@@ -716,6 +871,8 @@ pub fn start_receiver(
     preview_tx: PreviewSink,
 ) -> Result<ReceiverStatus, String> {
     stop_receiver();
+    // Clean any orphan plaintext MediaMTX YAML left behind by a previous abnormal exit.
+    let _ = cleanup_orphan_config_files_in(&private_runtime_dir());
     // Ensure any active pull stream releases ports/decoder before receiver starts.
     sender::stop_sender_and_wait(Duration::from_millis(600));
     *LAST_ERROR.lock().unwrap() = None;
@@ -732,6 +889,10 @@ pub fn start_receiver(
 
     cfg.protocol = normalize_protocol(&cfg.protocol);
     cfg.path = normalize_stream_path(&cfg.path);
+    if let Err(err) = validate_receiver_config(&cfg) {
+        *LAST_ERROR.lock().unwrap() = Some(err.clone());
+        return Err(err);
+    }
     if cfg.rtsp_port == 0 {
         cfg.rtsp_port = default_rtsp_port();
     }
@@ -760,9 +921,7 @@ pub fn start_receiver(
         );
         yaml = yaml.replace(&single, &dual);
     }
-    let config_file = env::temp_dir().join(format!("awc-mediamtx-{api_port}.yml"));
-    fs::write(&config_file, &yaml)
-        .map_err(|e| format!("failed to write MediaMTX config {}: {e}", config_file.display()))?;
+    let config_file = write_unique_config_file(api_port, &yaml)?;
 
     let mut cmd = Command::new(&exe_path);
     cmd.arg(&config_file)
@@ -779,9 +938,13 @@ pub fn start_receiver(
         cmd.current_dir(parent);
     }
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to launch {}: {e}", exe_path.display()))?;
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = fs::remove_file(&config_file);
+            return Err(format!("failed to launch mediamtx: {e}"));
+        }
+    };
 
     #[cfg(windows)]
     let job = win_job::KillOnCloseJob::attach(&child);
@@ -817,9 +980,16 @@ pub fn start_receiver(
         monitor_done.store(true, Ordering::Release);
     });
 
+    let safe_push = sender::redact_url_credentials(&push_urls.primary);
+    let safe_usb = push_urls.usb_primary.as_deref().map(sender::redact_url_credentials);
     println!(
-        "mediamtx: receiver started (proto={}, api=127.0.0.1:{}, push={}, usb={:?})",
-        cfg.protocol, api_port, push_urls.primary, push_urls.usb_primary
+        "mediamtx: receiver started (proto={}, api=127.0.0.1:{}, loopback_only={}, auth={}, push={}, usb={:?})",
+        cfg.protocol,
+        api_port,
+        cfg.bind_loopback_only,
+        !cfg.auth_user.trim().is_empty(),
+        safe_push,
+        safe_usb
     );
 
     *ACTIVE_RECEIVER.lock().unwrap() = Some(ActiveReceiver {
@@ -993,6 +1163,7 @@ mod tests {
             srt_latency_ms: 50,
             auth_user: "studio".to_string(),
             auth_pass: "s3cr3t".to_string(),
+            bind_loopback_only: false,
         };
         let yaml = generate_mediamtx_yaml(&cfg, 19997, "192.168.1.42");
         assert!(yaml.contains("hls: no"));
@@ -1002,6 +1173,7 @@ mod tests {
         assert!(yaml.contains("api: yes"));
         assert!(yaml.contains("apiAddress: 127.0.0.1:19997"));
         assert!(yaml.contains("rtsp: yes"));
+        assert!(yaml.contains("rtspAddress: 127.0.0.1:8554"));
         assert!(yaml.contains("rtspTransports: [udp, tcp]"));
         assert!(yaml.contains("webrtc: yes"));
         assert!(yaml.contains("webrtcAddress: :8889"));
@@ -1112,5 +1284,71 @@ mod tests {
         ));
         assert!(!parse_mediamtx_path_ready(r#"{"error":"path not found"}"#));
         assert!(!parse_mediamtx_path_ready("not json"));
+    }
+
+    #[test]
+    fn yaml_injection_and_half_auth_are_blocked() {
+        let mut cfg = ReceiverConfig {
+            auth_user: "studio".to_string(),
+            auth_pass: "bad\"\npaths:\n  all:\n    runOnReady: calc.exe".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_receiver_config(&cfg).is_err());
+
+        // Even if yaml_escape is called directly, newlines/quotes stay strictly escaped.
+        let escaped = yaml_escape(&cfg.auth_pass);
+        assert!(!escaped.contains('\n'));
+        assert!(!escaped.contains('\r'));
+        assert!(escaped.contains("\\n"));
+
+        // Half-configured auth fails closed.
+        cfg.auth_pass.clear();
+        assert!(validate_receiver_config(&cfg).is_err());
+
+        // Privileged ports (< 1024) are rejected.
+        cfg.auth_user.clear();
+        cfg.srt_port = 80;
+        assert!(validate_receiver_config(&cfg).is_err());
+
+        // Short SRT passphrase (< 10 chars) is rejected.
+        cfg.srt_port = 8890;
+        cfg.srt_passphrase = "short".to_string();
+        assert!(validate_receiver_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn loopback_only_mode_restricts_all_listeners_and_auth_ips() {
+        let cfg = ReceiverConfig {
+            protocol: "rtsp".to_string(),
+            bind_loopback_only: true,
+            ..Default::default()
+        };
+        let yaml = generate_mediamtx_yaml(&cfg, 19995, "192.168.1.50");
+        assert!(yaml.contains("rtspAddress: 127.0.0.1:8554"));
+        assert!(yaml.contains("rtmpAddress: 127.0.0.1:1935"));
+        assert!(yaml.contains("srtAddress: 127.0.0.1:8890"));
+        assert!(yaml.contains("webrtcAddress: 127.0.0.1:8889"));
+        assert!(!yaml.contains("ips: []"));
+    }
+
+    #[test]
+    fn orphan_mediamtx_configs_are_cleaned_without_touching_unrelated_files() {
+        let tmp = env::temp_dir().join(format!("awacast-orphan-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let orphan1 = tmp.join("awc-mediamtx-1234-19999-abc-0.yml");
+        let orphan2 = tmp.join("awc-mediamtx-9999-19998-def-1.yml");
+        let keep = tmp.join("keep-notes.txt");
+        fs::write(&orphan1, "pass: secret1").unwrap();
+        fs::write(&orphan2, "pass: secret2").unwrap();
+        fs::write(&keep, "unrelated").unwrap();
+
+        let removed = cleanup_orphan_config_files_in(&tmp);
+        assert_eq!(removed, 2);
+        assert!(!orphan1.exists());
+        assert!(!orphan2.exists());
+        assert!(keep.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

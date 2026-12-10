@@ -1210,6 +1210,120 @@ fn percent_encode_userinfo(raw: &str) -> String {
     out
 }
 
+/// Redacts embedded userinfo (`user:pass@`) and sensitive query parameters
+/// (`passphrase`, `password`, `token`, `auth`, `streamid` credentials) before logging.
+pub fn redact_url_credentials(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let (authority, tail) = match rest.find(|c| matches!(c, '/' | '?' | '#')) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let safe_authority = match authority.rsplit_once('@') {
+        Some((_, host_port)) => format!("***@{host_port}"),
+        None => authority.to_string(),
+    };
+    let safe_tail = if let Some((path, query_and_frag)) = tail.split_once('?') {
+        let (query, frag) = match query_and_frag.split_once('#') {
+            Some((q, f)) => (q, Some(f)),
+            None => (query_and_frag, None),
+        };
+        let redacted_query = query
+            .split('&')
+            .map(|pair| {
+                let Some((k, v)) = pair.split_once('=') else {
+                    return pair.to_string();
+                };
+                if k.eq_ignore_ascii_case("passphrase")
+                    || k.eq_ignore_ascii_case("password")
+                    || k.eq_ignore_ascii_case("token")
+                    || k.eq_ignore_ascii_case("auth")
+                {
+                    format!("{k}=***")
+                } else if k.eq_ignore_ascii_case("streamid") {
+                    let parts: Vec<&str> = v.split(':').collect();
+                    if parts.len() >= 3 {
+                        format!("{k}={}:{}:***", parts[0], parts[1])
+                    } else {
+                        pair.to_string()
+                    }
+                } else {
+                    pair.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        match frag {
+            Some(f) => format!("{path}?{redacted_query}#{f}"),
+            None => format!("{path}?{redacted_query}"),
+        }
+    } else {
+        tail.to_string()
+    };
+    format!("{scheme}://{safe_authority}{safe_tail}")
+}
+
+/// Validates a host string (IPv4, bracketed IPv6, or RFC-1123 hostname) to prevent
+/// URL authority smuggling (`@`, `/`, `?`, `#`, whitespace, or control characters).
+pub fn validate_stream_host(host: &str) -> Result<(), String> {
+    let h = host.trim();
+    if h.is_empty() || h.len() > 253 {
+        return Err("invalid stream host: empty or too long".to_string());
+    }
+    if h.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return Err("invalid stream host: contains whitespace or control chars".to_string());
+    }
+    if h.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Ok(());
+    }
+    if h.starts_with('[') && h.ends_with(']') {
+        let inner = &h[1..h.len() - 1];
+        if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            return Ok(());
+        }
+        return Err("invalid IPv6 stream host".to_string());
+    }
+    if h.starts_with('.') || h.ends_with('.') || h.starts_with('-') || h.ends_with('-') {
+        return Err("invalid stream hostname".to_string());
+    }
+    if !h
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return Err("invalid stream host: disallowed characters".to_string());
+    }
+    Ok(())
+}
+
+/// Enforces strict URL scheme allowlists (`rtsp://` for RTSP, `http://`/`https://` for MJPEG)
+/// and host validation to block FFmpeg protocol smuggling (`file://`, `concat:`, etc.).
+pub fn validate_stream_url(source: StreamSource, url: &str) -> Result<(), String> {
+    let u = url.trim();
+    if u.is_empty() || u.len() > 2048 {
+        return Err("invalid stream URL: empty or too long".to_string());
+    }
+    if u.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return Err("invalid stream URL: contains whitespace or control chars".to_string());
+    }
+    let Some((scheme, _)) = u.split_once("://") else {
+        return Err("invalid stream URL: missing scheme".to_string());
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    let allowed = match source {
+        StreamSource::Rtsp => scheme_lower == "rtsp",
+        StreamSource::Mjpeg => scheme_lower == "http" || scheme_lower == "https",
+    };
+    if !allowed {
+        return Err(format!(
+            "disallowed URL scheme '{scheme_lower}' for stream source"
+        ));
+    }
+    let host = extract_url_host(u)
+        .ok_or_else(|| "invalid stream URL: missing host".to_string())?;
+    validate_stream_host(&host)
+}
+
 pub fn build_rtsp_url(
     host: &str,
     port: u16,
@@ -1389,10 +1503,16 @@ pub fn start_sender(source: StreamSource, url: String, on_frame: PreviewSink) ->
     start_sender_with_options(source, url, StreamStartOptions::default(), on_frame)
 }
 
-fn spawn_control_latency_probe(session_gen: u64, host: String, control_port: u16) {
+fn spawn_control_latency_probe(
+    session_gen: u64,
+    host: String,
+    control_port: u16,
+    basic_auth: Option<(String, String)>,
+) {
     thread::spawn(move || {
         let client = match reqwest::blocking::Client::builder()
             .timeout(Duration::from_millis(600))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
         {
             Ok(c) => c,
@@ -1426,7 +1546,11 @@ fn spawn_control_latency_probe(session_gen: u64, host: String, control_port: u16
                 break;
             }
 
-            if let Ok(resp) = client.get(&status_url).send() {
+            let mut status_req = client.get(&status_url);
+            if let Some((ref u, ref p)) = basic_auth {
+                status_req = status_req.basic_auth(u, Some(p));
+            }
+            if let Ok(resp) = status_req.send() {
                 if let Ok(v) = resp.json::<serde_json::Value>() {
                     let enc = v["encode_latency_ms"]
                         .as_f64()
@@ -1456,10 +1580,30 @@ pub fn start_sender_with_options(
     opts: StreamStartOptions,
     on_frame: PreviewSink,
 ) -> bool {
+    if let Some(ref host) = opts.host {
+        if !host.trim().is_empty() {
+            if let Err(err) = validate_stream_host(host) {
+                set_sender_error("INVALID_URL", err);
+                return false;
+            }
+        }
+    }
     let (video_url, companion_audio_url) = resolve_stream_urls(source, &url, &opts);
+    if let Err(err) = validate_stream_url(source, &video_url) {
+        set_sender_error("INVALID_URL", err);
+        return false;
+    }
+    if let Some(ref ca) = companion_audio_url {
+        if let Err(err) = validate_stream_url(StreamSource::Rtsp, ca) {
+            set_sender_error("INVALID_URL", format!("invalid companion audio URL: {err}"));
+            return false;
+        }
+    }
+    let safe_video = redact_url_credentials(&video_url);
+    let safe_audio = companion_audio_url.as_deref().map(redact_url_credentials);
     println!(
         "sender: starting stream from {} at {} (companion_audio={:?}, push_receiver={})",
-        source as u8, video_url, companion_audio_url, opts.is_push_receiver
+        source as u8, safe_video, safe_audio, opts.is_push_receiver
     );
     if SENDER_RUNNING.load(Ordering::Relaxed) || SENDER_STOPPING.load(Ordering::Acquire) {
         set_sender_error("ALREADY_RUNNING", "上一路视频流仍在退出，请稍候重试");
@@ -1482,6 +1626,13 @@ pub fn start_sender_with_options(
     refresh_preview_channel();
     HW_DECODE_FAILED_THIS_SESSION.store(false, Ordering::Relaxed);
 
+    let basic_auth = opts
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|u| (u.to_string(), opts.password.clone().unwrap_or_default()));
+
     if !opts.is_push_receiver {
         if let Some(host) = opts
             .host
@@ -1492,12 +1643,12 @@ pub fn start_sender_with_options(
             .or_else(|| extract_url_host(&video_url))
         {
             let ctl_port = opts.control_port.filter(|&p| p > 0).unwrap_or(8080);
-            spawn_control_latency_probe(session_gen, host, ctl_port);
+            spawn_control_latency_probe(session_gen, host, ctl_port, basic_auth.clone());
         }
     }
 
     let handle = thread::spawn(move || match source {
-        StreamSource::Mjpeg => run_mjpeg(session_gen, on_frame, video_url, companion_audio_url),
+        StreamSource::Mjpeg => run_mjpeg(session_gen, on_frame, video_url, companion_audio_url, basic_auth),
         StreamSource::Rtsp => run_rtsp(session_gen, on_frame, video_url, companion_audio_url),
     });
     *SENDER_THREAD.lock().unwrap() = Some(handle);
@@ -1570,12 +1721,29 @@ unsafe extern "C" fn companion_interrupt_cb(opaque: *mut c_void) -> c_int {
     0
 }
 
+const RTSP_PROTOCOL_WHITELIST: &str = "rtsp,rtp,tcp,udp";
+
+fn apply_rtsp_security_opts(opts: &mut ff::Dictionary) {
+    opts.set("protocol_whitelist", RTSP_PROTOCOL_WHITELIST);
+}
+
+fn find_rtsp_input_format() -> Result<*const ffi::AVInputFormat, ff::Error> {
+    let fmt = unsafe { ffi::av_find_input_format(c"rtsp".as_ptr()) };
+    if fmt.is_null() {
+        Err(ff::Error::DemuxerNotFound)
+    } else {
+        Ok(fmt)
+    }
+}
+
 fn open_companion_rtsp_input(
     url: &str,
-    opts: ff::Dictionary,
+    mut opts: ff::Dictionary,
     interrupt: &CompanionInterrupt,
 ) -> Result<ff::format::context::Input, ff::Error> {
     let c_url = CString::new(url).map_err(|_| ff::Error::InvalidData)?;
+    let rtsp_fmt = find_rtsp_input_format()?;
+    apply_rtsp_security_opts(&mut opts);
     unsafe {
         let mut ps = ffi::avformat_alloc_context();
         if ps.is_null() {
@@ -1590,7 +1758,7 @@ fn open_companion_rtsp_input(
         let open_ret = ffi::avformat_open_input(
             &mut ps,
             c_url.as_ptr(),
-            ptr::null(),
+            rtsp_fmt,
             &mut opts_ptr,
         );
         let _ = ff::Dictionary::own(opts_ptr);
@@ -1649,7 +1817,8 @@ fn run_companion_rtsp_audio(url: String, stop: Arc<AtomicBool>) {
     };
     let should_continue = || SENDER_RUNNING.load(Ordering::Acquire) && !stop.load(Ordering::Acquire);
 
-    println!("sender: companion RTSP audio worker armed for {url}");
+    let safe_url = redact_url_credentials(&url);
+    println!("sender: companion RTSP audio worker armed for {safe_url}");
 
     'outer: while should_continue() {
         if !crate::audio::is_audio_enabled() {
@@ -1714,7 +1883,7 @@ fn run_companion_rtsp_audio(url: String, stop: Arc<AtomicBool>) {
             continue;
         };
 
-        println!("sender: companion RTSP audio connected ({url})");
+        println!("sender: companion RTSP audio connected ({safe_url})");
 
         let mut packet = ff::Packet::empty();
         let mut audio_player: Option<crate::audio::AudioPlayer> = None;
@@ -1849,10 +2018,16 @@ fn run_companion_rtsp_audio(url: String, stop: Arc<AtomicBool>) {
 
 // --- MJPEG path ---
 
-fn run_mjpeg(session_gen: u64, on_frame: PreviewSink, url: String, companion_audio_url: Option<String>) {
+fn run_mjpeg(
+    session_gen: u64,
+    on_frame: PreviewSink,
+    url: String,
+    companion_audio_url: Option<String>,
+    basic_auth: Option<(String, String)>,
+) {
     let _guard = SenderRunGuard(session_gen);
     DECODER_MODE.store(DECODER_NONE, Ordering::Release);
-    println!("sender: connecting to MJPEG at {url}");
+    println!("sender: connecting to MJPEG at {}", redact_url_credentials(&url));
 
     // Spawn standalone RTSP audio receiver alongside MJPEG when configured.
     let _companion_audio = companion_audio_url.map(CompanionAudioHandle::spawn);
@@ -1869,8 +2044,10 @@ fn run_mjpeg(session_gen: u64, on_frame: PreviewSink, url: String, companion_aud
         .enable_all()
         .build()
         .expect("tokio runtime for mjpeg");
+    let auth_ref = basic_auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
     let end = rt.block_on(mjpeg::run_session(
         &url,
+        auth_ref,
         || SENDER_RUNNING.load(Ordering::Relaxed),
         |jpeg| {
             // The phone keeps sending every frame it produces, so the byte
@@ -2028,9 +2205,11 @@ unsafe extern "C" fn rtsp_interrupt_cb(_opaque: *mut c_void) -> c_int {
 
 fn open_rtsp_input_interruptible(
     url: &str,
-    opts: ff::Dictionary,
+    mut opts: ff::Dictionary,
 ) -> Result<ff::format::context::Input, ff::Error> {
     let c_url = CString::new(url).map_err(|_| ff::Error::InvalidData)?;
+    let rtsp_fmt = find_rtsp_input_format()?;
+    apply_rtsp_security_opts(&mut opts);
     unsafe {
         let mut ps = ffi::avformat_alloc_context();
         if ps.is_null() {
@@ -2045,7 +2224,7 @@ fn open_rtsp_input_interruptible(
         let open_ret = ffi::avformat_open_input(
             &mut ps,
             c_url.as_ptr(),
-            ptr::null(),
+            rtsp_fmt,
             &mut opts_ptr,
         );
         // Reclaim any unconsumed options so they are freed cleanly.
@@ -3162,5 +3341,54 @@ mod tests {
         assert!(!preview_interval_elapsed(100, 108)); // 120fps frame skipped for preview
         assert!(!preview_interval_elapsed(100, 115));
         assert!(preview_interval_elapsed(100, 116)); // >=16ms (~60fps) allowed
+    }
+
+    #[test]
+    fn stream_url_and_host_validation_blocks_ffmpeg_protocol_smuggling() {
+        assert!(validate_stream_host("192.168.1.42").is_ok());
+        assert!(validate_stream_host("127.0.0.1").is_ok());
+        assert!(validate_stream_host("[::1]").is_ok());
+        assert!(validate_stream_host("phone.local").is_ok());
+
+        assert!(validate_stream_host("evil.com@127.0.0.1").is_err());
+        assert!(validate_stream_host("127.0.0.1/path").is_err());
+        assert!(validate_stream_host("127.0.0.1\r\nHost: x").is_err());
+        assert!(validate_stream_host("").is_err());
+
+        assert!(validate_stream_url(StreamSource::Rtsp, "rtsp://u:p@192.168.1.42:8554/live").is_ok());
+        assert!(validate_stream_url(StreamSource::Mjpeg, "http://192.168.1.42:8080/video").is_ok());
+        // Reject dangerous FFmpeg protocols
+        assert!(validate_stream_url(StreamSource::Rtsp, "file:///C:/Windows/win.ini").is_err());
+        assert!(validate_stream_url(StreamSource::Rtsp, "concat:a|b").is_err());
+        assert!(validate_stream_url(StreamSource::Rtsp, "http://192.168.1.42:8080/video").is_err());
+        assert!(validate_stream_url(StreamSource::Mjpeg, "file:///etc/passwd").is_err());
+        assert!(validate_stream_url(StreamSource::Mjpeg, "rtsp://127.0.0.1:8554/live").is_err());
+    }
+
+    #[test]
+    fn redact_url_credentials_strips_userinfo_and_secret_query_params() {
+        assert_eq!(
+            redact_url_credentials("rtsp://studio:s3cr3t@192.168.1.50:8554/live"),
+            "rtsp://***@192.168.1.50:8554/live"
+        );
+        assert_eq!(
+            redact_url_credentials(
+                "srt://192.168.1.50:8890?streamid=publish:awacast:studio:s3cr3t&latency=50&passphrase=topsecret123"
+            ),
+            "srt://192.168.1.50:8890?streamid=publish:awacast:***&latency=50&passphrase=***"
+        );
+        assert_eq!(
+            redact_url_credentials("http://192.168.1.50:8080/video"),
+            "http://192.168.1.50:8080/video"
+        );
+    }
+
+    #[test]
+    fn ffmpeg_rtsp_demuxer_and_protocol_whitelist_are_locked() {
+        ff::init().expect("ffmpeg init");
+        assert!(find_rtsp_input_format().is_ok());
+        let mut opts = ff::Dictionary::new();
+        apply_rtsp_security_opts(&mut opts);
+        assert_eq!(opts.get("protocol_whitelist"), Some("rtsp,rtp,tcp,udp"));
     }
 }

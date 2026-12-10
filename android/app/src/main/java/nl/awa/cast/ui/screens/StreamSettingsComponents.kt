@@ -244,6 +244,17 @@ internal fun ProtocolAdvancedCard(
                             enabled = enabled,
                             isSecret = true,
                             onSave = { camView.setRtspAuth(streamConfig.rtspUsername, it) },
+                            position = ItemPosition.MIDDLE
+                        )
+                        val isZhLabel = strings.rtspUsernameTitle.any { it.code > 127 }
+                        PageToggleRow(
+                            title = if (isZhLabel) "仅本机/USB 控制监听 (127.0.0.1)" else "USB/Loopback-only Control (127.0.0.1)",
+                            summary = if (isZhLabel) "仅允许 USB adb 隧道访问 :8080 控制接口，屏蔽局域网" else "Restrict :8080 control/MJPEG to USB adb tunnel only",
+                            checked = streamConfig.controlBindLoopbackOnly,
+                            onCheckedChange = camView::setControlBindLoopbackOnly,
+                            isMiuix = isMiuix,
+                            enabled = enabled,
+                            icon = AwaIcons.Tune,
                             position = ItemPosition.BOTTOM
                         )
                     }

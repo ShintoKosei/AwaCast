@@ -1,5 +1,5 @@
-param(
-    [string]$Version = '1.0.0',
+﻿param(
+    [string]$Version = '',
     [ValidateSet('all', 'build', 'package')]
     [string]$Stage = 'all',
     [switch]$SkipFetchMediaMtx
@@ -10,6 +10,19 @@ $root = Split-Path -Parent $PSScriptRoot
 $distDir = Join-Path $root 'dist'
 $releaseDir = Join-Path $root 'desktop\build\windows\x64\runner\Release'
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+# Resolve version dynamically from desktop/pubspec.yaml when -Version is omitted.
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $pubspec = Get-Content -Path (Join-Path $root 'desktop\pubspec.yaml') -Raw
+    if ($pubspec -match '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+)') {
+        $Version = $matches[1]
+    } else {
+        throw 'Could not resolve version from desktop/pubspec.yaml'
+    }
+}
+$Version = $Version.Trim().TrimStart('v', 'V')
+$versionTag = "v$Version"
+Write-Host "Target release version: $versionTag"
 
 $required = @(
     'awacast-desktop.exe',
@@ -30,6 +43,44 @@ $required = @(
     'data\app.so'
 )
 
+$forbiddenPatterns = @(
+    '*.pdb',
+    '*.lib',
+    '*.exp',
+    '*.yml',
+    '*.yaml',
+    '*.jks',
+    '*.keystore',
+    'keystore.properties',
+    'softcam.dll',
+    'avdevice-*.dll',
+    'avfilter-*.dll',
+    'postproc-*.dll',
+    'ffmpeg.exe',
+    'ffprobe.exe',
+    'ffplay.exe'
+)
+
+function Clean-ReleaseHygiene {
+    param([string]$TargetDir)
+    if (-not (Test-Path $TargetDir)) { return }
+    Get-ChildItem -Path $TargetDir -Recurse -File -Include $forbiddenPatterns -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    $runtimeDir = Join-Path $TargetDir 'runtime'
+    if (Test-Path $runtimeDir) {
+        Remove-Item -Path $runtimeDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Assert-ReleaseHygiene {
+    param([string]$TargetDir)
+    $leaks = Get-ChildItem -Path $TargetDir -Recurse -File -Include $forbiddenPatterns -ErrorAction SilentlyContinue
+    if ($leaks) {
+        $list = ($leaks | ForEach-Object { $_.FullName }) -join ', '
+        throw "Release hygiene check failed — forbidden files present: $list"
+    }
+}
+
 function Assert-ReleaseBundle {
     foreach ($rel in $required) {
         $full = Join-Path $releaseDir $rel
@@ -37,7 +88,8 @@ function Assert-ReleaseBundle {
             throw "Missing required Release artifact: $full"
         }
     }
-    Write-Host "Release bundle verified ($($required.Count) required artifacts present)."
+    Assert-ReleaseHygiene $releaseDir
+    Write-Host "Release bundle verified ($($required.Count) required artifacts present, hygiene clean)."
 }
 
 if ($Stage -in @('all', 'build')) {
@@ -76,32 +128,47 @@ if ($Stage -in @('all', 'build')) {
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" }
     Pop-Location
 
-    # 4. Build Flutter Windows Release (CMake bundles awacast-core, required FFmpeg DLLs, native vcam DLLs, adb, mediamtx)
+    # 4. Build Flutter Windows Release (CMake bundles awacast-core, FFmpeg DLLs, native vcam DLLs, adb, mediamtx)
     Write-Host '=== Building Flutter Windows (release) ==='
     Push-Location (Join-Path $root 'desktop')
     flutter build windows --release
     if ($LASTEXITCODE -ne 0) { throw "flutter build windows --release failed ($LASTEXITCODE)" }
     Pop-Location
 
-    # 5. Strip unused FFmpeg DLLs or debug/link leftovers from staging dir
-    Get-ChildItem -Path (Join-Path $releaseDir '*') -Include 'avdevice-*.dll','avfilter-*.dll','postproc-*.dll','*.pdb','*.lib','*.exp','ffmpeg.exe','ffprobe.exe','ffplay.exe' -File -ErrorAction SilentlyContinue | Remove-Item -Force
+    # 5. Strip debug symbols, unused FFmpeg DLLs, and any stray runtime/secret artifacts
+    Clean-ReleaseHygiene $releaseDir
     Assert-ReleaseBundle
 }
 
 if ($Stage -in @('all', 'package')) {
-    # Package uses existing awacast-core.exe & awacast-desktop.exe in $releaseDir verbatim
-    # (preserving any Authenticode signatures applied between -Stage build and -Stage package).
+    # Remove any legacy portable helper scripts from $releaseDir so NSIS stays clean.
+    foreach ($bat in @('register-vcam.bat', 'unregister-vcam.bat')) {
+        $p = Join-Path $releaseDir $bat
+        if (Test-Path $p) { Remove-Item -Path $p -Force }
+    }
+    Clean-ReleaseHygiene $releaseDir
     Assert-ReleaseBundle
 
-    # Write one-click register/unregister helper scripts for Portable ZIP users
-    Set-Content -Path (Join-Path $releaseDir 'register-vcam.bat') -Encoding ASCII -Value "@echo off`r`nregsvr32 /s `"%~dp0awacast-dshow-vcam.dll`"`r`nif errorlevel 1 goto :fail`r`nregsvr32 /s `"%~dp0awacast-mf-vcam.dll`"`r`nif errorlevel 1 goto :fail`r`necho AwaCast Virtual Camera registered.`r`npause`r`nexit /b 0`r`n:fail`r`necho Registration failed. Please right-click and choose Run as administrator.`r`npause`r`nexit /b 1`r`n"
-    Set-Content -Path (Join-Path $releaseDir 'unregister-vcam.bat') -Encoding ASCII -Value "@echo off`r`nregsvr32 /u /s `"%~dp0awacast-dshow-vcam.dll`"`r`nif errorlevel 1 goto :fail`r`nregsvr32 /u /s `"%~dp0awacast-mf-vcam.dll`"`r`nif errorlevel 1 goto :fail`r`necho AwaCast Virtual Camera unregistered.`r`npause`r`nexit /b 0`r`n:fail`r`necho Unregistration failed. Please right-click and choose Run as administrator.`r`npause`r`nexit /b 1`r`n"
+    # 6. Assemble Portable ZIP in a clean temporary staging directory
+    $portableStage = Join-Path ([System.IO.Path]::GetTempPath()) ("awacast-portable-" + [System.Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
+    try {
+        Copy-Item -Path (Join-Path $releaseDir '*') -Destination $portableStage -Recurse -Force
+        Clean-ReleaseHygiene $portableStage
 
-    # 6. Create Portable ZIP (maximum compression)
-    $zipOut = Join-Path $distDir 'AwaCast-Desktop-win64-portable.zip'
-    if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
-    Compress-Archive -Path (Join-Path $releaseDir '*') -DestinationPath $zipOut -CompressionLevel Optimal
-    Write-Host "Created portable archive: $zipOut ($([math]::Round((Get-Item $zipOut).Length / 1MB, 2)) MB)"
+        Set-Content -Path (Join-Path $portableStage 'register-vcam.bat') -Encoding ASCII -Value "@echo off`r`nregsvr32 /s `"%~dp0awacast-dshow-vcam.dll`"`r`nif errorlevel 1 goto :fail`r`nregsvr32 /s `"%~dp0awacast-mf-vcam.dll`"`r`nif errorlevel 1 goto :fail`r`necho AwaCast Virtual Camera registered.`r`npause`r`nexit /b 0`r`n:fail`r`necho Registration failed. Please right-click and choose Run as administrator.`r`npause`r`nexit /b 1`r`n"
+        Set-Content -Path (Join-Path $portableStage 'unregister-vcam.bat') -Encoding ASCII -Value "@echo off`r`nregsvr32 /u /s `"%~dp0awacast-dshow-vcam.dll`"`r`nif errorlevel 1 goto :fail`r`nregsvr32 /u /s `"%~dp0awacast-mf-vcam.dll`"`r`nif errorlevel 1 goto :fail`r`necho AwaCast Virtual Camera unregistered.`r`npause`r`nexit /b 0`r`n:fail`r`necho Unregistration failed. Please right-click and choose Run as administrator.`r`npause`r`nexit /b 1`r`n"
+        Assert-ReleaseHygiene $portableStage
+
+        $zipOut = Join-Path $distDir "AwaCast-$versionTag-windows-x86_64-portable.zip"
+        if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
+        Compress-Archive -Path (Join-Path $portableStage '*') -DestinationPath $zipOut -CompressionLevel Optimal
+        Write-Host "Created portable archive: $zipOut ($([math]::Round((Get-Item $zipOut).Length / 1MB, 2)) MB)"
+    } finally {
+        if (Test-Path $portableStage) {
+            Remove-Item -Path $portableStage -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 
     # 7. Compile NSIS installer if makensis is installed
     $makensis = (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
@@ -115,7 +182,8 @@ if ($Stage -in @('all', 'package')) {
     }
 
     if ($makensis) {
-        $setupOut = Join-Path $distDir 'AwaCast-Desktop-win64-setup.exe'
+        $setupOut = Join-Path $distDir "AwaCast-$versionTag-windows-x86_64-setup.exe"
+        if (Test-Path $setupOut) { Remove-Item $setupOut -Force }
         $nsiPath = Join-Path $root 'packaging\awacast-desktop.nsi'
         & $makensis /INPUTCHARSET UTF8 "/DAPP_VERSION=$Version" "/DRELEASE_DIR=$releaseDir" "/DOUT_FILE=$setupOut" $nsiPath
         if ($LASTEXITCODE -ne 0) { throw "makensis failed ($LASTEXITCODE)" }

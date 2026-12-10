@@ -1,4 +1,13 @@
+import com.android.build.api.variant.FilterConfiguration
 import java.util.Properties
+
+val appVersionName = "1.1.0"
+val baseVersionCode = 2 // Strictly > v1.0.0 (versionCode = 1)
+val abiVersionOffsets = mapOf<String?, Int>(
+    null to 10_000,          // universal:   10002 (> 1)
+    "armeabi-v7a" to 20_000, // armeabi-v7a: 20002 (> universal)
+    "arm64-v8a" to 30_000,   // arm64-v8a:   30002 (> armeabi-v7a > universal)
+)
 
 plugins {
     alias(libs.plugins.android.application)
@@ -39,13 +48,19 @@ android {
         applicationId = "nl.awa.cast"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = baseVersionCode
+        versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         resourceConfigurations += listOf("zh", "en")
-        ndk {
-            abiFilters += listOf("arm64-v8a")
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = true
         }
     }
 
@@ -116,7 +131,6 @@ dependencies {
     implementation("io.ktor:ktor-server-content-negotiation:3.5.1")
     implementation("io.ktor:ktor-serialization-kotlinx-json:3.5.1")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json")
-    implementation("io.ktor:ktor-server-cors:3.5.1")
 
     // Aligned to 2.8.1 to match RTSP-Server 1.4.3's compiled BaseSender.stop$default ABI.
     implementation("com.github.pedroSG94.RootEncoder:library:2.8.1")
@@ -148,4 +162,51 @@ dependencies {
 // all used miuix APIs compile and link cleanly against 37.1.
 tasks.matching { it.name.endsWith("AarMetadata") }.configureEach {
     enabled = false
+}
+
+// Deterministic monotonic versionCode per ABI (universal < armeabi-v7a < arm64-v8a),
+// guaranteeing clean in-place upgrades from v1.0.0 (versionCode 1) or universal builds.
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.outputs.forEach { output ->
+            val abi = output.filters
+                .find { it.filterType == FilterConfiguration.FilterType.ABI }
+                ?.identifier
+            val offset = abiVersionOffsets[abi] ?: 10_000
+            output.versionCode.set(offset + baseVersionCode)
+        }
+    }
+}
+
+// Normalize release APK filenames dynamically from appVersionName and stage them into ../dist/.
+val stageReleaseApks = tasks.register("stageReleaseApks") {
+    val apkReleaseDir = layout.buildDirectory.dir("outputs/apk/release")
+    val repoDistDir = rootProject.projectDir.parentFile.resolve("dist")
+    val versionStr = appVersionName
+    doLast {
+        val outDir = apkReleaseDir.get().asFile
+        if (!outDir.isDirectory) error("Release APK output directory missing: $outDir")
+        repoDistDir.mkdirs()
+
+        val abiMap = linkedMapOf(
+            "arm64-v8a" to "AwaCast-v${versionStr}-android-arm64-v8a.apk",
+            "armeabi-v7a" to "AwaCast-v${versionStr}-android-armeabi-v7a.apk",
+            "universal" to "AwaCast-v${versionStr}-android-universal.apk",
+        )
+        for ((abiKey, targetName) in abiMap) {
+            val src = outDir.listFiles()
+                ?.filter { it.isFile && it.extension == "apk" && it.name.startsWith("app-${abiKey}-release") }
+                ?.sortedBy { it.name.length }
+                ?.firstOrNull()
+                ?: error("Missing release APK for ABI '$abiKey' in $outDir")
+
+            src.copyTo(outDir.resolve(targetName), overwrite = true)
+            src.copyTo(repoDistDir.resolve(targetName), overwrite = true)
+            println("Staged Android release APK: $targetName (${src.length()} bytes)")
+        }
+    }
+}
+
+tasks.matching { it.name == "assembleRelease" }.configureEach {
+    finalizedBy(stageReleaseApks)
 }

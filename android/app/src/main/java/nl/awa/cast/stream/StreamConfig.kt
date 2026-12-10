@@ -200,8 +200,9 @@ data class StreamConfig(
     val whipUrl: String = "",
     val whipBearerToken: String = "",
     val whipIceServer: String = "",
-    // HTTP-MJPEG settings
+    // HTTP-MJPEG & Control server settings
     val httpPort: Int = 8080,
+    val controlBindLoopbackOnly: Boolean = false,
     val jpegQuality: Int = 80,
     val mjpegStandaloneRtspAudio: Boolean = false,
 ) {

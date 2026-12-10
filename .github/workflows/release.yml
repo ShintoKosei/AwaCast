@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version tag (e.g. v1.0.0)'
+        description: 'Release version tag (e.g. v1.1.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.1.0'
 
 permissions:
   contents: read
@@ -71,34 +71,51 @@ jobs:
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleRelease --no-daemon --console=plain
 
-      - name: Verify APK signature with apksigner
+      - name: Verify APK signatures with apksigner
         if: steps.keystore.outputs.has_keystore == 'true'
         shell: bash
         run: |
           APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)"
-          "$APKSIGNER" verify --verbose --print-certs android/app/build/outputs/apk/release/app-release.apk
+          TAG="${{ steps.meta.outputs.version_tag }}"
+          for abi in arm64-v8a armeabi-v7a universal; do
+            APK="dist/AwaCast-${TAG}-android-${abi}.apk"
+            if [ ! -f "$APK" ]; then
+              APK="$(ls android/app/build/outputs/apk/release/app-${abi}-release*.apk | head -n 1)"
+            fi
+            "$APKSIGNER" verify --verbose --print-certs "$APK"
+          done
 
       - name: Clean up temporary keystore
         if: always()
         shell: bash
         run: rm -f "$RUNNER_TEMP/awacast-release.jks"
 
-      - name: Stage & upload Android APK
+      - name: Stage & verify Android ABI APKs
         shell: bash
         run: |
           mkdir -p dist
-          APK_SRC="$(ls android/app/build/outputs/apk/release/app-release*.apk | head -n 1)"
-          if [ -z "$APK_SRC" ]; then
-            echo "Release APK not found!" >&2
-            ls -la android/app/build/outputs/apk/release/ || true
-            exit 1
-          fi
-          cp "$APK_SRC" "dist/AwaCast-Android-${{ steps.meta.outputs.version_tag }}.apk"
+          TAG="${{ steps.meta.outputs.version_tag }}"
+          for abi in arm64-v8a armeabi-v7a universal; do
+            DEST="dist/AwaCast-${TAG}-android-${abi}.apk"
+            if [ ! -f "$DEST" ]; then
+              SRC="$(ls android/app/build/outputs/apk/release/app-${abi}-release*.apk | head -n 1)"
+              if [ -z "$SRC" ]; then
+                echo "Release APK for ABI ${abi} not found!" >&2
+                ls -la android/app/build/outputs/apk/release/ || true
+                exit 1
+              fi
+              cp "$SRC" "$DEST"
+            fi
+            ls -lh "$DEST"
+          done
 
       - uses: actions/upload-artifact@v7
         with:
           name: android-release-artifact
-          path: dist/AwaCast-Android-${{ steps.meta.outputs.version_tag }}.apk
+          path: |
+            dist/AwaCast-${{ steps.meta.outputs.version_tag }}-android-arm64-v8a.apk
+            dist/AwaCast-${{ steps.meta.outputs.version_tag }}-android-armeabi-v7a.apk
+            dist/AwaCast-${{ steps.meta.outputs.version_tag }}-android-universal.apk
           if-no-files-found: error
 
   build-windows:
@@ -204,7 +221,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: unsigned-awacast-setup
-          path: dist/AwaCast-Desktop-win64-setup.exe
+          path: dist/AwaCast-${{ needs.build-android.outputs.version_tag }}-windows-x86_64-setup.exe
           if-no-files-found: error
 
       # -----------------------------------------------------------------------
@@ -226,7 +243,7 @@ jobs:
       # - name: Verify installer Authenticode signature
       #   shell: pwsh
       #   run: |
-      #     $sig = Get-AuthenticodeSignature 'dist\AwaCast-Desktop-win64-setup.exe'
+      #     $sig = Get-AuthenticodeSignature "dist\AwaCast-${{ needs.build-android.outputs.version_tag }}-windows-x86_64-setup.exe"
       #     Write-Host "Authenticode status: $($sig.Status) ($($sig.SignerCertificate.Subject))"
       #     if ($sig.Status -ne 'Valid') { throw "Invalid Authenticode signature: $($sig.Status)" }
 
@@ -235,8 +252,8 @@ jobs:
         with:
           name: windows-release-artifacts
           path: |
-            dist/AwaCast-Desktop-win64-setup.exe
-            dist/AwaCast-Desktop-win64-portable.zip
+            dist/AwaCast-${{ needs.build-android.outputs.version_tag }}-windows-x86_64-setup.exe
+            dist/AwaCast-${{ needs.build-android.outputs.version_tag }}-windows-x86_64-portable.zip
           if-no-files-found: error
 
   publish-release:
@@ -283,15 +300,17 @@ jobs:
             ### Downloads
             | Package | Platform | Description |
             | :--- | :--- | :--- |
-            | `AwaCast-Desktop-win64-setup.exe` | Windows 10/11 (x64) | Standard installer (registers DirectShow & Win11 MF virtual camera + optional firewall rule) |
-            | `AwaCast-Desktop-win64-portable.zip` | Windows 10/11 (x64) | Standalone portable archive (no installation required) |
-            | `AwaCast-Android-${{ needs.build-android.outputs.version_tag }}.apk` | Android (`arm64-v8a`) | R8-optimized signed Android companion app |
+            | `AwaCast-${{ needs.build-android.outputs.version_tag }}-windows-x86_64-setup.exe` | Windows 10/11 (x86_64) | Standard installer (registers DirectShow & Win11 MF virtual camera + optional firewall rule) |
+            | `AwaCast-${{ needs.build-android.outputs.version_tag }}-windows-x86_64-portable.zip` | Windows 10/11 (x86_64) | Standalone portable archive (includes one-click vcam register/unregister scripts) |
+            | `AwaCast-${{ needs.build-android.outputs.version_tag }}-android-arm64-v8a.apk` | Android 64-bit (`arm64-v8a`) | Recommended R8-optimized signed APK for modern 64-bit Android devices |
+            | `AwaCast-${{ needs.build-android.outputs.version_tag }}-android-armeabi-v7a.apk` | Android 32-bit (`armeabi-v7a`) | R8-optimized signed APK for 32-bit ARM Android devices |
+            | `AwaCast-${{ needs.build-android.outputs.version_tag }}-android-universal.apk` | Android Universal (`arm64-v8a` + `armeabi-v7a`) | Universal signed APK compatible with both 64-bit and 32-bit ARM devices |
             | `SHA256SUMS.txt` | All | SHA-256 checksums for all release artifacts |
 
             ### Verification & Windows SmartScreen
             Verify file integrity against `SHA256SUMS.txt` before running:
             ```powershell
-            Get-FileHash .\AwaCast-Desktop-win64-setup.exe -Algorithm SHA256
+            Get-FileHash .\AwaCast-${{ needs.build-android.outputs.version_tag }}-windows-x86_64-setup.exe -Algorithm SHA256
             ```
             > **Note**: Windows binaries are currently unsigned open-source builds. If Windows Defender SmartScreen shows an *"Unknown publisher"* prompt on first launch, verify the SHA-256 hash above and click **More info → Run anyway**.
 

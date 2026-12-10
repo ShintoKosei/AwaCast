@@ -49,11 +49,13 @@ pub enum MjpegEnd {
 /// closed when this returns, so the phone sees the viewer leave right away.
 pub async fn run_session(
     url: &str,
+    basic_auth: Option<(&str, &str)>,
     running: impl Fn() -> bool,
     mut on_jpeg: impl FnMut(Vec<u8>),
 ) -> MjpegEnd {
     let client = match reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     {
         Ok(client) => client,
@@ -61,12 +63,33 @@ pub async fn run_session(
     };
 
     // Wait for the response headers, but keep checking for Stop while waiting.
-    let mut request = Box::pin(client.get(url).send());
+    let mut req = client.get(url);
+    if let Some((user, pass)) = basic_auth {
+        if !user.is_empty() {
+            req = req.basic_auth(user, Some(pass));
+        }
+    }
+    let mut request = Box::pin(req.send());
     let started = Instant::now();
     let mut response = loop {
         match tokio::time::timeout(POLL_INTERVAL, &mut request).await {
             Ok(Ok(response)) => match response.error_for_status() {
-                Ok(response) => break response,
+                Ok(response) => {
+                    // Reject unexpected content types (e.g. HTML/M3U8) instead of buffering arbitrary streams.
+                    if let Some(ct) = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        let lower = ct.to_ascii_lowercase();
+                        if !lower.starts_with("multipart/") && !lower.starts_with("image/jpeg") {
+                            return MjpegEnd::Failed(format!(
+                                "unexpected MJPEG Content-Type: {ct}"
+                            ));
+                        }
+                    }
+                    break response;
+                }
                 Err(error) => return MjpegEnd::Failed(format!("MJPEG connect failed: {error}")),
             },
             Ok(Err(error)) => return MjpegEnd::Failed(format!("MJPEG connect failed: {error}")),

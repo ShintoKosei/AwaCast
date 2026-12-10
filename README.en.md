@@ -29,7 +29,7 @@ Turn your Android device into a high-frame-rate Windows virtual camera, screen m
 
 ## Quickstart
 
-1. **Download**: Grab the Windows installer (`AwaCast-Desktop-win64-setup.exe` or `AwaCast-Desktop-win64-portable.zip`) and Android APK (`AwaCast-Android-*.apk`) from [Releases](../../releases).
+1. **Download**: Grab the Windows installer (`AwaCast-v*-windows-x86_64-setup.exe` or `AwaCast-v*-windows-x86_64-portable.zip`) and Android APK (`AwaCast-v*-android-arm64-v8a.apk` for 64-bit, `armeabi-v7a` for 32-bit, or `universal`) from [Releases](../../releases).
 2. **Install & Prepare**: Install and launch AwaCast on both devices:
    - **Wi-Fi**: Connect your phone and PC to the same local network.
    - **USB**: Enable **USB Debugging** in Android Developer Options and connect via USB cable.
@@ -126,14 +126,16 @@ flutter build windows --release
 .\scripts\build-desktop-release.ps1
 ```
 Outputs in `dist/`:
-- `AwaCast-Desktop-win64-setup.exe` (NSIS installer, registers DirectShow & Win11 MF virtual camera + optional local firewall rule)
-- `AwaCast-Desktop-win64-portable.zip` (self-contained portable bundle)
+- `AwaCast-v<version>-windows-x86_64-setup.exe` (NSIS installer, registers DirectShow & Win11 MF virtual camera + optional local firewall rule)
+- `AwaCast-v<version>-windows-x86_64-portable.zip` (self-contained portable bundle with vcam register/unregister scripts)
+- Android Release builds stage `AwaCast-v<version>-android-{arm64-v8a,armeabi-v7a,universal}.apk` in `dist/`.
 
 ---
 
 ## Privacy & Security
 
 - **Local Peer-to-Peer Only**: AwaCast streams video and audio directly between your Android device and Windows PC over local Wi-Fi or USB (ADB). It does not connect to external cloud servers, collect analytics, or upload any personal data.
+- **Defense-in-Depth Hardening**: The localhost `awacast-core` control API binds strictly to `127.0.0.1` with per-session token authentication and cross-origin browser blocking; MediaMTX push ingest defaults to random publish credentials and supports **loopback-only (`127.0.0.1`)** binding plus **SRT passphrase encryption**; configuring credentials on Android simultaneously protects RTSP, MJPEG, and HTTP control endpoints, with AndroidKeyStore AES-GCM encryption at rest and cloud/ADB backups disabled. See [Security & Hardening Guide (docs/SECURITY.md)](docs/SECURITY.md).
 - **Clean Installation & Removal**: The Windows installer bundles only the core application, FFmpeg runtime, MediaMTX ingest gateway, ADB platform-tools, and the open-source DirectShow / Windows 11 Media Foundation virtual camera components. Running the uninstaller cleanly unregisters both COM components, removes the optional local firewall rule, and deletes all installed application files.
 
 ---

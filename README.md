@@ -29,7 +29,7 @@
 
 ## 快速使用
 
-1. **下载安装包**：前往 [Releases](../../releases) 页面，下载 Windows 端安装程序（`AwaCast-Desktop-win64-setup.exe` 或免安装便携包 `AwaCast-Desktop-win64-portable.zip`）与 Android 端安装包（`AwaCast-Android-*.apk`）。
+1. **下载安装包**：前往 [Releases](../../releases) 页面，下载 Windows 端安装程序（`AwaCast-v*-windows-x86_64-setup.exe` 或免安装便携包 `AwaCast-v*-windows-x86_64-portable.zip`）与 Android 端安装包（推荐 64 位 `AwaCast-v*-android-arm64-v8a.apk`，32 位设备选 `armeabi-v7a`，通用选 `universal`）。
 2. **安装并配置连接**：在电脑和手机上分别安装并启动 AwaCast：
    - **Wi-Fi 模式**：确保手机与电脑处于同一局域网。
    - **USB 模式**：在手机「开发者选项」中开启「USB 调试」并通过数据线连接电脑。
@@ -126,14 +126,16 @@ flutter build windows --release
 .\scripts\build-desktop-release.ps1
 ```
 产物输出至 `dist/`：
-- `AwaCast-Desktop-win64-setup.exe`（NSIS 安装包，自动注册 DirectShow 与 Win11 MF 虚拟摄像头及可选本地防火墙规则）
-- `AwaCast-Desktop-win64-portable.zip`（免安装独立便携包）
+- `AwaCast-v<version>-windows-x86_64-setup.exe`（NSIS 安装包，自动注册 DirectShow 与 Win11 MF 虚拟摄像头及可选本地防火墙规则）
+- `AwaCast-v<version>-windows-x86_64-portable.zip`（免安装独立便携包，内含一键注册/注销虚拟摄像头脚本）
+- Android Release 构建同步在 `dist/` 输出 `AwaCast-v<version>-android-{arm64-v8a,armeabi-v7a,universal}.apk` 三包。
 
 ---
 
 ## 隐私与安全声明
 
 - **纯本地点对点传输**：AwaCast 仅通过局域网 Wi-Fi 或 USB（ADB）在您的 Android 设备与 Windows 电脑之间直接传输音视频流，不连接任何外部云服务器，不收集遥测统计，也不上传任何个人数据。
+- **纵深安全加固**：本地 `awacast-core` 控制 API 仅监听 `127.0.0.1` 并强制按次随机令牌鉴权、拦截跨站浏览器请求；MediaMTX 收流默认启用随机推流凭据并支持 **仅本机 (`127.0.0.1`) 监听** 与 **SRT 加密口令**；Android 端配置认证密码后会同步保护 RTSP 流、MJPEG 与 HTTP 远控接口，且本地凭据经 AndroidKeyStore AES-GCM 加密存储并禁止自动备份。详见 [安全加固指南 (docs/SECURITY.md)](docs/SECURITY.md)。
 - **干净安装与卸载**：Windows 安装程序仅打包核心客户端、FFmpeg 运行时、MediaMTX 收流网关、ADB 工具集及开源 DirectShow / Windows 11 Media Foundation 虚拟摄像头组件。执行卸载程序时会完整注销虚拟摄像头 COM 组件、移除本地防火墙规则并清理全部应用文件。
 
 ---

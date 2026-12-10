@@ -9,7 +9,6 @@ import io.ktor.server.engine.*
 import io.ktor.server.cio.*
 import io.ktor.server.http.content.staticResources
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
-import io.ktor.server.plugins.cors.routing.CORS
 import io.ktor.server.request.receive
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
@@ -27,12 +26,15 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.OutputStream
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 
 object VideoStreamServer {
 
     private const val ACTIVITY_LEASE_MS = 15_000L
     private const val ACTIVITY_SWEEP_MS = 2_000L
+    private const val MAX_ACTIVE_CLIENTS = 32
 
     @Serializable
     data class ActivityResponse(val active: Boolean, val lease_ms: Long)
@@ -81,7 +83,9 @@ object VideoStreamServer {
         // Active input source ("camera" or "screen") so desktop preview hides optical controls during screen cast.
         val input_source: String = "camera",
         // Real sliding-average frame capture/queue-to-encode-output latency (ms).
-        val encode_latency_ms: Float? = null
+        val encode_latency_ms: Float? = null,
+        // True when HTTP Basic Auth (matching RTSP credentials) is required on control/video routes.
+        val auth_required: Boolean = false
     )
 
     @Serializable
@@ -132,8 +136,47 @@ object VideoStreamServer {
     var settingsProvider: (() -> SettingsResponse)? = null
     var statsProvider: (() -> StatsResponse)? = null
     var audioProvider: (() -> AudioStateResponse)? = null
+    // Supplies `(username, password)` for optional HTTP Basic Auth on control & MJPEG endpoints.
+    var authProvider: (() -> Pair<String, String>)? = null
     // Returns null on success, or an error message String if rejected
     var onAudioUpdated: ((AudioUpdateRequest) -> String?)? = null
+
+    /**
+     * Constant-time HTTP Basic Auth verifier using fixed-length SHA-256 digests so
+     * mismatched credential lengths never short-circuit timing.
+     */
+    internal fun isBasicAuthAuthorized(
+        authHeader: String?,
+        username: String,
+        password: String,
+    ): Boolean {
+        if (username.isBlank() || password.isBlank()) return true
+        val raw = authHeader?.trim() ?: return false
+        if (!raw.startsWith("Basic ", ignoreCase = true)) return false
+        val encoded = raw.substring(6).trim()
+        if (encoded.isEmpty()) return false
+        val decoded = runCatching { Base64.getDecoder().decode(encoded) }.getOrNull() ?: return false
+        val expected = "$username:$password".toByteArray(Charsets.UTF_8)
+        val digestA = MessageDigest.getInstance("SHA-256").digest(decoded)
+        val digestB = MessageDigest.getInstance("SHA-256").digest(expected)
+        return MessageDigest.isEqual(digestA, digestB)
+    }
+
+    private suspend fun enforceSecurity(call: ApplicationCall): Boolean {
+        // Block cross-origin browser requests; native desktop clients never send Origin.
+        val origin = call.request.headers[HttpHeaders.Origin]?.trim()
+        if (!origin.isNullOrEmpty()) {
+            call.respond(HttpStatusCode.Forbidden, mapOf("error" to "Cross-origin requests are forbidden"))
+            return false
+        }
+        val (user, pass) = authProvider?.invoke() ?: ("" to "")
+        if (!isBasicAuthAuthorized(call.request.headers[HttpHeaders.Authorization], user, pass)) {
+            call.response.header(HttpHeaders.WWWAuthenticate, """Basic realm="AwaCast"""")
+            call.respond(HttpStatusCode.Unauthorized, mapOf("error" to "Authentication required"))
+            return false
+        }
+        return true
+    }
 
     @Volatile private var mobileFps: Float? = null
     @Volatile private var mjpegBandwidthMbps: Float? = null
@@ -176,16 +219,22 @@ object VideoStreamServer {
     val hasActiveActivityClients: Boolean
         get() = activeClients.isNotEmpty()
 
-    fun toggleServer(port: Int = 8080) {
+    fun toggleServer(port: Int = 8080, host: String = "0.0.0.0") {
         if (isRunning) {
             stop()
         } else {
-            start(port)
+            start(port, host)
         }
         onServerStateChanged?.invoke(isRunning)
     }
 
-    fun start(port: Int = 8080) {
+    fun restart(port: Int = 8080, host: String = "0.0.0.0") {
+        stop()
+        start(port, host)
+        onServerStateChanged?.invoke(isRunning)
+    }
+
+    fun start(port: Int = 8080, host: String = "0.0.0.0") {
         if (server != null) return
 
         activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Default).also { scope ->
@@ -197,7 +246,7 @@ object VideoStreamServer {
             }
         }
 
-        server = embeddedServer(CIO, port = port) {
+        server = embeddedServer(CIO, port = port, host = host) {
             install(ContentNegotiation) {
                 json(
                     Json {
@@ -207,20 +256,21 @@ object VideoStreamServer {
                     }
                 )
             }
-            install(CORS) {
-                anyHost()
-                allowMethod(HttpMethod.Get)
-                allowMethod(HttpMethod.Post)
-                allowMethod(HttpMethod.Delete)
-                allowHeader(HttpHeaders.ContentType)
-            }
             routing {
                 get("/activity") {
+                    if (!enforceSecurity(call)) return@get
                     val clientId = call.request.queryParameters["client_id"]
                         ?.takeIf { it.isNotBlank() && it.length <= 128 }
                     if (clientId == null) {
                         call.respond(HttpStatusCode.BadRequest, mapOf("error" to "client_id is required"))
                         return@get
+                    }
+                    if (!activeClients.containsKey(clientId) && activeClients.size >= MAX_ACTIVE_CLIENTS) {
+                        expireInactiveClients()
+                        if (activeClients.size >= MAX_ACTIVE_CLIENTS) {
+                            call.respond(HttpStatusCode.TooManyRequests, mapOf("error" to "too many active clients"))
+                            return@get
+                        }
                     }
                     activeClients[clientId] = System.currentTimeMillis()
                     // A heartbeat is also a reconciliation signal. RTSP may
@@ -232,6 +282,7 @@ object VideoStreamServer {
                 }
 
                 delete("/activity") {
+                    if (!enforceSecurity(call)) return@delete
                     val clientId = call.request.queryParameters["client_id"]
                     if (clientId.isNullOrBlank()) {
                         call.respond(HttpStatusCode.BadRequest, mapOf("error" to "client_id is required"))
@@ -243,6 +294,7 @@ object VideoStreamServer {
                 }
 
                 get("/video") {
+                    if (!enforceSecurity(call)) return@get
                     onUserConnected?.invoke()
                     try {
                         call.respondOutputStream(
@@ -266,14 +318,17 @@ object VideoStreamServer {
                 }
 
                 get("/stats") {
+                    if (!enforceSecurity(call)) return@get
                     call.respond(statsProvider?.invoke() ?: StatsResponse(null, null, null, null, null, null))
                 }
 
                 get("/status") {
+                    if (!enforceSecurity(call)) return@get
                     call.respond(statsProvider?.invoke() ?: StatsResponse(null, null, null, null, null, null))
                 }
 
                 get("/audio") {
+                    if (!enforceSecurity(call)) return@get
                     call.respond(
                         audioProvider?.invoke() ?: AudioStateResponse(
                             enabled = false,
@@ -285,6 +340,7 @@ object VideoStreamServer {
                 }
 
                 post("/audio") {
+                    if (!enforceSecurity(call)) return@post
                     try {
                         val request = call.receive<AudioUpdateRequest>()
                         val error = onAudioUpdated?.invoke(request)
@@ -301,8 +357,8 @@ object VideoStreamServer {
                             )
                             call.respond(HttpStatusCode.OK, updated)
                         }
-                    } catch (e: Exception) {
-                        call.respond(HttpStatusCode.BadRequest, mapOf("error" to (e.message ?: "Invalid payload")))
+                    } catch (_: Exception) {
+                        call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid payload"))
                     }
                 }
 
@@ -323,6 +379,7 @@ object VideoStreamServer {
                 }
 
                 get("/settings") {
+                    if (!enforceSecurity(call)) return@get
                     val response = settingsProvider?.invoke() ?: SettingsResponse(
                         camera = "back",
                         resolution_str = "1280x720",
@@ -340,6 +397,7 @@ object VideoStreamServer {
 
                 // POST Endpoint
                 post("/settings") {
+                    if (!enforceSecurity(call)) return@post
                     try {
                         val request = call.receive<SettingsUpdateRequest>()
                         val error = onSettingsUpdated?.invoke(request)
@@ -348,27 +406,29 @@ object VideoStreamServer {
                         } else {
                             call.respond(HttpStatusCode.OK, mapOf("status" to "success"))
                         }
-                    } catch (e: Exception) {
-                        call.respond(HttpStatusCode.BadRequest, mapOf("error" to (e.message ?: "Invalid payload")))
+                    } catch (_: Exception) {
+                        call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid payload"))
                     }
                 }
 
-                // GET Endpoint
+                // GET Endpoint (legacy convenience; strictly authenticated & origin-blocked)
                 get("/control") {
+                    if (!enforceSecurity(call)) return@get
                     val params = call.request.queryParameters
-                    Log.d("AWA", "$params")
+                    val camParam = params["camera"]?.lowercase()?.takeIf { it == "front" || it == "back" }
+                    val focusMode = params["focus_mode"]?.toIntOrNull()?.takeIf { it == 0 || it == 1 }
                     val update = SettingsUpdateRequest(
-                        camera = params["camera"],
+                        camera = camParam,
                         resolution_str = params["resolution_str"],
-                        zoom = params["zoom"]?.toFloatOrNull(),
+                        zoom = params["zoom"]?.toFloatOrNull()?.takeIf { it.isFinite() },
                         flash = params["flash"]?.toBooleanStrictOrNull(),
                         exposure_index = params["exposure_index"]?.toIntOrNull(),
                         autofocus = params["autofocus"]?.toBooleanStrictOrNull(),
-                        focus_mode = params["focus_mode"]?.toIntOrNull(),
-                        focus_distance = params["focus_distance"]?.toFloatOrNull(),
+                        focus_mode = focusMode,
+                        focus_distance = params["focus_distance"]?.toFloatOrNull()?.takeIf { it.isFinite() },
                         switchCamera = if (params.contains("switch_camera")) true else null,
-                        stream_quality = params["stream_quality"]?.toIntOrNull(),
-                        fps = params["fps"]?.toIntOrNull(),
+                        stream_quality = params["stream_quality"]?.toIntOrNull()?.coerceIn(10, 100),
+                        fps = params["fps"]?.toIntOrNull()?.coerceIn(0, 240),
                     )
 
                     val error = onSettingsUpdated?.invoke(update)

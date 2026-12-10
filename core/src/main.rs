@@ -17,9 +17,213 @@ mod vc;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 64 * 1024;
+const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AuthPolicy {
+    Required(String),
+    DisabledInsecureDev,
+}
+
+/// Minimal zero-dependency FIPS 180-4 SHA-256 used to normalize secret lengths
+/// before constant-time comparison (eliminates length-mismatch timing leaks).
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let ha = sha256(a);
+    let hb = sha256(b);
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= ha[i] ^ hb[i];
+    }
+    diff == 0
+}
+
+#[cfg(windows)]
+fn generate_ephemeral_token() -> String {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let mut bytes = [0u8; 32];
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        panic!("OS CSPRNG (BCryptGenRandom) failed with status {status}");
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(not(windows))]
+fn generate_ephemeral_token() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .expect("OS CSPRNG (/dev/urandom) failed");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn resolve_auth_policy_from(token_env: Option<String>, allow_insecure_env: Option<String>) -> AuthPolicy {
+    if let Some(tok) = token_env.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return AuthPolicy::Required(tok);
+    }
+    if allow_insecure_env
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        eprintln!("[security] WARNING: AWACAST_CORE_ALLOW_INSECURE=1 enabled; local API auth is disabled");
+        return AuthPolicy::DisabledInsecureDev;
+    }
+    // Fail-closed default: generate an unguessable in-memory token so accidental standalone runs
+    // never expose an unauthenticated localhost control plane.
+    AuthPolicy::Required(generate_ephemeral_token())
+}
+
+fn authorize_request(
+    policy: &AuthPolicy,
+    origin: Option<&str>,
+    sec_fetch_site: Option<&str>,
+    token_header: Option<&str>,
+    auth_header: Option<&str>,
+) -> Result<(), (&'static str, &'static str)> {
+    // Reject browser-originated requests unconditionally; native Flutter/HTTP clients never send Origin.
+    if origin.map(str::trim).is_some_and(|o| !o.is_empty()) {
+        return Err(("403 Forbidden", "cross-origin browser requests are forbidden"));
+    }
+    if sec_fetch_site
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+    {
+        return Err(("403 Forbidden", "browser fetch requests are forbidden"));
+    }
+    let AuthPolicy::Required(expected) = policy else {
+        return Ok(());
+    };
+    let supplied = token_header
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            auth_header
+                .map(str::trim)
+                .and_then(|v| {
+                    let (scheme, rest) = v.split_once(' ')?;
+                    scheme.eq_ignore_ascii_case("bearer").then_some(rest.trim())
+                })
+                .filter(|s| !s.is_empty())
+        });
+    match supplied {
+        Some(tok) if constant_time_eq(tok.as_bytes(), expected.as_bytes()) => Ok(()),
+        _ => Err(("401 Unauthorized", "missing or invalid X-AwaCast-Token")),
+    }
+}
+
+async fn write_json_response(
+    stream: &mut TcpStream,
+    status: &str,
+    json_body: &Value,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let body_bytes = serde_json::to_vec(json_body).unwrap_or_else(|_| b"{}".to_vec());
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.write_all(&body_bytes).await?;
+    Ok(())
+}
 
 #[tokio::main]
 async fn main() {
@@ -32,6 +236,11 @@ async fn main() {
         }
     }
 
+    let auth_policy = Arc::new(resolve_auth_policy_from(
+        std::env::var("AWACAST_CORE_TOKEN").ok(),
+        std::env::var("AWACAST_CORE_ALLOW_INSECURE").ok(),
+    ));
+
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
         .expect("failed to bind awacast-core localhost listener");
@@ -39,7 +248,8 @@ async fn main() {
     println!("AWACAST_CORE_PORT={bound_port}");
     let _ = std::io::stdout().flush();
     eprintln!(
-        "[startup] awacast-core port={bound_port} ready in {}ms",
+        "[startup] awacast-core port={bound_port} auth={} ready in {}ms",
+        matches!(*auth_policy, AuthPolicy::Required(_)),
         boot.elapsed().as_millis()
     );
 
@@ -55,8 +265,9 @@ async fn main() {
         };
         let tx = preview_tx.clone();
         let rx = preview_rx.clone();
+        let policy = auth_policy.clone();
         tokio::spawn(async move {
-            let _ = handle_connection(stream, tx, rx).await;
+            let _ = handle_connection(stream, tx, rx, policy).await;
         });
     }
 }
@@ -65,24 +276,30 @@ async fn handle_connection(
     mut stream: TcpStream,
     preview_tx: Arc<watch::Sender<Arc<Vec<u8>>>>,
     mut preview_rx: watch::Receiver<Arc<Vec<u8>>>,
+    auth_policy: Arc<AuthPolicy>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
-    let header_end;
-    loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(());
+    let header_end = match tokio::time::timeout(REQUEST_IO_TIMEOUT, async {
+        loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok::<Option<usize>, std::io::Error>(None);
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(Some(pos + 4));
+            }
+            if buf.len() > MAX_HEADER_BYTES {
+                return Ok(None);
+            }
         }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = pos + 4;
-            break;
-        }
-        if buf.len() > 65536 {
-            return Ok(());
-        }
-    }
+    })
+    .await
+    {
+        Ok(Ok(Some(end))) => end,
+        _ => return Ok(()),
+    };
 
     let header_str = String::from_utf8_lossy(&buf[..header_end]);
     let mut lines = header_str.lines();
@@ -93,34 +310,105 @@ async fn handle_connection(
     let path = raw_path.split('?').next().unwrap_or("/");
 
     let mut content_len: usize = 0;
+    let mut origin: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
+    let mut token_header: Option<String> = None;
+    let mut auth_header: Option<String> = None;
+
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                match val.parse::<usize>() {
+                    Ok(len) if len <= MAX_BODY_BYTES => content_len = len,
+                    Ok(_) => {
+                        write_json_response(
+                            &mut stream,
+                            "413 Payload Too Large",
+                            &json!({ "ok": false, "error": "request body exceeds 64KB limit" }),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        write_json_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            &json!({ "ok": false, "error": "invalid Content-Length" }),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("sec-fetch-site") {
+                sec_fetch_site = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("x-awacast-token") {
+                token_header = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(val.to_string());
             }
         }
     }
 
-    let mut body = buf[header_end..].to_vec();
-    while body.len() < content_len {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            break;
-        }
-        body.extend_from_slice(&tmp[..n]);
-    }
-    body.truncate(content_len);
-
-    if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n";
-        stream.write_all(resp.as_bytes()).await?;
+    if let Err((status, msg)) = authorize_request(
+        &auth_policy,
+        origin.as_deref(),
+        sec_fetch_site.as_deref(),
+        token_header.as_deref(),
+        auth_header.as_deref(),
+    ) {
+        write_json_response(&mut stream, status, &json!({ "ok": false, "error": msg })).await?;
         return Ok(());
     }
 
-    // Live MJPEG multipart preview stream
+    if method == "OPTIONS" {
+        write_json_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            &json!({ "ok": false, "error": "OPTIONS preflight is disabled" }),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    if body.len() < content_len {
+        let read_res = tokio::time::timeout(REQUEST_IO_TIMEOUT, async {
+            while body.len() < content_len {
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&tmp[..n]);
+                if body.len() > MAX_BODY_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "payload too large",
+                    ));
+                }
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+        if !matches!(read_res, Ok(Ok(()))) {
+            write_json_response(
+                &mut stream,
+                "408 Request Timeout",
+                &json!({ "ok": false, "error": "timed out reading request body" }),
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+    body.truncate(content_len);
+
+    // Live MJPEG multipart preview stream (authenticated)
     if method == "GET" && path == "/api/preview.mjpeg" {
         let _mjpeg_guard = preview_shm::MjpegSubscriberGuard::enter();
-        let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
         stream.write_all(header.as_bytes()).await?;
         loop {
             if preview_rx.changed().await.is_err() {
@@ -147,15 +435,15 @@ async fn handle_connection(
         return Ok(());
     }
 
-    // Latest single JPEG frame
+    // Latest single JPEG frame (authenticated)
     if method == "GET" && path == "/api/preview/latest.jpg" {
         let frame = preview_rx.borrow().clone();
         if frame.is_empty() {
-            let resp = "HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+            let resp = "HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
             stream.write_all(resp.as_bytes()).await?;
         } else {
             let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
                 frame.len()
             );
             stream.write_all(hdr.as_bytes()).await?;
@@ -167,17 +455,22 @@ async fn handle_connection(
     let payload: Value = if body.is_empty() {
         json!({})
     } else {
-        serde_json::from_slice(&body).unwrap_or_else(|_| json!({}))
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => {
+                write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "ok": false, "error": "invalid JSON payload" }),
+                )
+                .await?;
+                return Ok(());
+            }
+        }
     };
 
     let (status, json_body) = dispatch(method, path, payload, &preview_tx).await;
-    let body_bytes = serde_json::to_vec(&json_body).unwrap_or_else(|_| b"{}".to_vec());
-    let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-        body_bytes.len()
-    );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.write_all(&body_bytes).await?;
+    write_json_response(&mut stream, status, &json_body).await?;
     Ok(())
 }
 
@@ -474,6 +767,7 @@ async fn dispatch(
         }
         ("POST", "/api/shutdown") => {
             mediamtx::stop_receiver();
+            adb::clear_all_forwards().await;
             adb::clear_all_reverses().await;
             sender::stop_sender();
             vc::init_cam(false, 720, 1280, Some(0), Some(30.0));
@@ -485,5 +779,155 @@ async fn dispatch(
             ("200 OK", json!({ "ok": true }))
         }
         _ => ("404 Not Found", json!({ "error": "not found" })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn sha256_and_constant_time_eq_handle_nist_vectors_and_varied_lengths() {
+        let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            hex(sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex(sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(constant_time_eq(b"secret-token-xyz", b"secret-token-xyz"));
+        assert!(!constant_time_eq(b"short", b"much-longer-secret"));
+        assert!(!constant_time_eq(b"secret-token-xy1", b"secret-token-xy2"));
+    }
+
+    #[test]
+    fn auth_policy_fails_closed_by_default() {
+        let p = resolve_auth_policy_from(None, None);
+        match p {
+            AuthPolicy::Required(tok) => assert_eq!(tok.len(), 64),
+            AuthPolicy::DisabledInsecureDev => panic!("default policy must fail closed"),
+        }
+        assert_eq!(
+            resolve_auth_policy_from(Some(" my-secret ".into()), None),
+            AuthPolicy::Required("my-secret".into())
+        );
+        assert_eq!(
+            resolve_auth_policy_from(None, Some("1".into())),
+            AuthPolicy::DisabledInsecureDev
+        );
+    }
+
+    #[test]
+    fn authorize_request_blocks_missing_token_and_browser_origins() {
+        let policy = AuthPolicy::Required("secret-token-123".to_string());
+        assert!(authorize_request(&policy, None, None, Some("secret-token-123"), None).is_ok());
+        assert!(authorize_request(&policy, None, None, None, Some("Bearer secret-token-123")).is_ok());
+        assert_eq!(
+            authorize_request(&policy, None, None, None, None).unwrap_err().0,
+            "401 Unauthorized"
+        );
+        assert_eq!(
+            authorize_request(&policy, None, None, Some("wrong-token"), None).unwrap_err().0,
+            "401 Unauthorized"
+        );
+        // Cross-origin browser request rejected even if token were present or auth disabled.
+        assert_eq!(
+            authorize_request(
+                &policy,
+                Some("https://evil.example"),
+                None,
+                Some("secret-token-123"),
+                None
+            )
+            .unwrap_err()
+            .0,
+            "403 Forbidden"
+        );
+        assert_eq!(
+            authorize_request(
+                &AuthPolicy::DisabledInsecureDev,
+                Some("http://localhost:3000"),
+                None,
+                None,
+                None
+            )
+            .unwrap_err()
+            .0,
+            "403 Forbidden"
+        );
+        assert_eq!(
+            authorize_request(&policy, None, Some("cross-site"), Some("secret-token-123"), None)
+                .unwrap_err()
+                .0,
+            "403 Forbidden"
+        );
+    }
+
+    async fn roundtrip(raw_req: &str, policy: AuthPolicy) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = watch::channel(Arc::new(Vec::<u8>::new()));
+        let tx = Arc::new(tx);
+        let policy = Arc::new(policy);
+
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let _ = handle_connection(sock, tx, rx, policy).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        let _ = srv.await;
+        String::from_utf8_lossy(&resp).to_string()
+    }
+
+    #[tokio::test]
+    async fn http_server_enforces_auth_no_cors_and_body_limits() {
+        let policy = AuthPolicy::Required("test-tok-xyz".to_string());
+
+        // 1. Unauthenticated request -> 401 and zero CORS headers
+        let r1 = roundtrip("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", policy.clone()).await;
+        assert!(r1.starts_with("HTTP/1.1 401 Unauthorized"));
+        assert!(!r1.to_ascii_lowercase().contains("access-control-allow-origin"));
+
+        // 2. Cross-origin browser probe -> 403
+        let r2 = roundtrip(
+            "OPTIONS /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n",
+            policy.clone(),
+        )
+        .await;
+        assert!(r2.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(!r2.to_ascii_lowercase().contains("access-control-allow-origin"));
+
+        // 3. Oversized Content-Length -> 413 Payload Too Large
+        let r3 = roundtrip(
+            "POST /api/flip HTTP/1.1\r\nHost: 127.0.0.1\r\nX-AwaCast-Token: test-tok-xyz\r\nContent-Length: 9999999\r\n\r\n",
+            policy.clone(),
+        )
+        .await;
+        assert!(r3.starts_with("HTTP/1.1 413 Payload Too Large"));
+
+        // 4. Malformed JSON -> 400 Bad Request
+        let r4 = roundtrip(
+            "POST /api/flip HTTP/1.1\r\nHost: 127.0.0.1\r\nX-AwaCast-Token: test-tok-xyz\r\nContent-Length: 5\r\n\r\n{bad!",
+            policy.clone(),
+        )
+        .await;
+        assert!(r4.starts_with("HTTP/1.1 400 Bad Request"));
+
+        // 5. Valid authenticated health check -> 200 OK without wildcard CORS
+        let r5 = roundtrip(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-AwaCast-Token: test-tok-xyz\r\n\r\n",
+            policy,
+        )
+        .await;
+        assert!(r5.starts_with("HTTP/1.1 200 OK"));
+        assert!(r5.contains(r#"{"ok":true}"#));
+        assert!(!r5.to_ascii_lowercase().contains("access-control-allow-origin"));
     }
 }

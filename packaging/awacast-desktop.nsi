@@ -1,6 +1,6 @@
 ﻿; AwaCast Desktop NSIS Installer Script (MUI2, English + Simplified Chinese)
 ; Build with:
-;   makensis /DAPP_VERSION=1.0.0 /DRELEASE_DIR="..\desktop\build\windows\x64\runner\Release" /DOUT_FILE="..\dist\AwaCast-Desktop-win64-setup.exe" "packaging\awacast-desktop.nsi"
+;   makensis /DAPP_VERSION=1.1.0 /DRELEASE_DIR="..\desktop\build\windows\x64\runner\Release" /DOUT_FILE="..\dist\AwaCast-v1.1.0-windows-x86_64-setup.exe" "packaging\awacast-desktop.nsi"
 
 Unicode true
 !include "MUI2.nsh"
@@ -14,13 +14,13 @@ Unicode true
   !define APP_PUBLISHER "AwaCast"
 !endif
 !ifndef APP_VERSION
-  !define APP_VERSION "1.0.0"
+  !define APP_VERSION "1.1.0"
 !endif
 !ifndef RELEASE_DIR
   !define RELEASE_DIR "..\desktop\build\windows\x64\runner\Release"
 !endif
 !ifndef OUT_FILE
-  !define OUT_FILE "..\dist\AwaCast-Desktop-win64-setup.exe"
+  !define OUT_FILE "..\dist\AwaCast-v${APP_VERSION}-windows-x86_64-setup.exe"
 !endif
 
 !define APP_EXE "awacast-desktop.exe"

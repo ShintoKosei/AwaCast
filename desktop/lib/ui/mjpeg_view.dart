@@ -9,11 +9,13 @@ class MjpegStreamView extends StatefulWidget {
     super.key,
     required this.url,
     required this.active,
+    this.headers,
     this.placeholder,
   });
 
   final String url;
   final bool active;
+  final Map<String, String>? headers;
   final Widget? placeholder;
 
   @override
@@ -51,6 +53,9 @@ class _MjpegStreamViewState extends State<MjpegStreamView> {
     _client = client;
     try {
       final req = http.Request('GET', Uri.parse(widget.url));
+      if (widget.headers != null) {
+        req.headers.addAll(widget.headers!);
+      }
       final resp = await client.send(req);
       if (resp.statusCode != 200) return;
 

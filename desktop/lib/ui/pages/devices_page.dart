@@ -788,10 +788,74 @@ class _DevicesPageState extends State<DevicesPage> {
                           context: context,
                           controller: _recPassCtrl,
                           label: settings.isZh ? '推流鉴权密码' : 'Publish Password',
-                          hint: settings.isZh ? '可选' : 'Optional',
+                          hint: settings.isZh ? '默认已随机生成，可清空关闭' : 'Random default; clear to disable',
                           obscureText: true,
                           onChanged: (v) => ctrl.receiverAuthPass = v,
                         ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          settings.isZh
+                              ? (ctrl.receiverAuthUser.trim().isNotEmpty &&
+                                      ctrl.receiverAuthPass.isNotEmpty
+                                  ? '已启用局域网推流鉴权（内嵌于推流地址）'
+                                  : '未启用鉴权：共享局域网存在越权推流风险')
+                              : (ctrl.receiverAuthUser.trim().isNotEmpty &&
+                                      ctrl.receiverAuthPass.isNotEmpty
+                                  ? 'Publish auth enabled (embedded in push URL)'
+                                  : 'Unauthenticated: open to devices on the same LAN'),
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: (ctrl.receiverAuthUser.trim().isNotEmpty &&
+                                    ctrl.receiverAuthPass.isNotEmpty)
+                                ? cs.onSurfaceVariant
+                                : cs.error,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: ctrl.receiverRunning
+                            ? null
+                            : () {
+                                ctrl.regenerateReceiverCredentials();
+                                _recUserCtrl.text = ctrl.receiverAuthUser;
+                                _recPassCtrl.text = ctrl.receiverAuthPass;
+                              },
+                        child: Text(settings.isZh ? '重置密码' : 'Regenerate'),
+                      ),
+                      TextButton(
+                        onPressed: ctrl.receiverRunning
+                            ? null
+                            : () {
+                                ctrl.clearReceiverCredentials();
+                                _recUserCtrl.clear();
+                                _recPassCtrl.clear();
+                              },
+                        child: Text(settings.isZh ? '清空' : 'Clear'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          settings.isZh
+                              ? '仅本机监听 (127.0.0.1 · 专供 USB adb reverse，屏蔽局域网)'
+                              : 'Loopback-only (127.0.0.1 · USB adb reverse only, blocks LAN)',
+                          style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+                        ),
+                      ),
+                      Switch(
+                        value: ctrl.receiverBindLoopbackOnly,
+                        onChanged: ctrl.receiverRunning
+                            ? null
+                            : (v) => ctrl.setReceiverBindLoopbackOnly(v),
                       ),
                     ],
                   ),

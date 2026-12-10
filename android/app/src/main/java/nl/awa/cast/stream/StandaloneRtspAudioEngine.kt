@@ -6,7 +6,6 @@ import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaRecorder
 import android.os.Build
-import android.util.Base64
 import android.util.Log
 import com.pedro.common.ConnectChecker
 import com.pedro.encoder.TimestampMode
@@ -24,6 +23,8 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -250,6 +251,32 @@ internal class PcmRtspAudioServer(
 ) {
     companion object {
         private const val TAG = "AWA-PcmRtsp"
+        private const val MAX_CLIENTS = 8
+        private const val MAX_HEADER_LINES = 64
+        private const val MAX_LINE_LENGTH = 2048
+        private const val CLIENT_SO_TIMEOUT_MS = 15_000
+
+        internal fun verifyBasicAuth(authHeader: String?, username: String, password: String): Boolean {
+            if (username.isBlank() || password.isBlank()) return true
+            val raw = authHeader?.trim() ?: return false
+            if (!raw.startsWith("Basic ", ignoreCase = true)) return false
+            val encoded = raw.substring(6).trim()
+            if (encoded.isEmpty()) return false
+            val decoded = runCatching { Base64.getDecoder().decode(encoded) }.getOrNull() ?: return false
+            val expected = "$username:$password".toByteArray(Charsets.UTF_8)
+            val digestA = MessageDigest.getInstance("SHA-256").digest(decoded)
+            val digestB = MessageDigest.getInstance("SHA-256").digest(expected)
+            return MessageDigest.isEqual(digestA, digestB)
+        }
+
+        internal fun sanitizeCSeq(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            return if (trimmed.isNotEmpty() && trimmed.length <= 10 && trimmed.all { it.isDigit() }) {
+                trimmed
+            } else {
+                "1"
+            }
+        }
     }
 
     private class PcmClient(
@@ -322,7 +349,12 @@ internal class PcmRtspAudioServer(
         while (running.get() && !ss.isClosed) {
             try {
                 val sock = ss.accept()
+                if (clients.size >= MAX_CLIENTS) {
+                    runCatching { sock.close() }
+                    continue
+                }
                 sock.tcpNoDelay = true
+                sock.soTimeout = CLIENT_SO_TIMEOUT_MS
                 val worker = Thread({ handleClient(sock) }, "AWA-PCM-RTSP-Client")
                 worker.isDaemon = true
                 worker.start()
@@ -345,19 +377,27 @@ internal class PcmRtspAudioServer(
             val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
             while (running.get() && !socket.isClosed) {
                 val requestLine = reader.readLine() ?: break
+                if (requestLine.length > MAX_LINE_LENGTH) break
                 if (requestLine.isBlank()) continue
                 val parts = requestLine.split(" ")
                 val method = parts.getOrNull(0) ?: continue
                 val headers = mutableMapOf<String, String>()
+                var headerCount = 0
+                var malformed = false
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (line.isEmpty()) break
+                    if (++headerCount > MAX_HEADER_LINES || line.length > MAX_LINE_LENGTH) {
+                        malformed = true
+                        break
+                    }
                     val sep = line.indexOf(':')
                     if (sep > 0) {
                         headers[line.substring(0, sep).trim().lowercase()] = line.substring(sep + 1).trim()
                     }
                 }
-                val cseq = headers["cseq"] ?: "1"
+                if (malformed) break
+                val cseq = sanitizeCSeq(headers["cseq"])
                 if (!isAuthorized(headers["authorization"])) {
                     sendRtspResponse(
                         client,
@@ -396,12 +436,13 @@ internal class PcmRtspAudioServer(
                         val responseTransport = if (transport.contains("TCP", ignoreCase = true)) {
                             client.isTcpInterleaved = true
                             val chMatch = Regex("interleaved=(\\d+)").find(transport)
-                            client.interleavedChannel = chMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                            client.interleavedChannel = (chMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0).coerceIn(0, 254)
                             "RTP/AVP/TCP;unicast;interleaved=${client.interleavedChannel}-${client.interleavedChannel + 1}"
                         } else {
                             client.isTcpInterleaved = false
                             val portMatch = Regex("client_port=(\\d+)").find(transport)
-                            client.udpRtpPort = portMatch?.groupValues?.get(1)?.toIntOrNull() ?: 5004
+                            val parsedPort = portMatch?.groupValues?.get(1)?.toIntOrNull()
+                            client.udpRtpPort = if (parsedPort != null && parsedPort in 1024..65534) parsedPort else 5004
                             val serverPort = udpSocket?.localPort ?: 50000
                             "RTP/AVP;unicast;client_port=${client.udpRtpPort}-${client.udpRtpPort + 1};server_port=$serverPort-${serverPort + 1}"
                         }
@@ -440,11 +481,8 @@ internal class PcmRtspAudioServer(
         }
     }
 
-    private fun isAuthorized(authHeader: String?): Boolean {
-        if (username.isBlank() || password.isBlank()) return true
-        val expected = "Basic " + Base64.encodeToString("$username:$password".toByteArray(), Base64.NO_WRAP)
-        return authHeader == expected
-    }
+    private fun isAuthorized(authHeader: String?): Boolean =
+        verifyBasicAuth(authHeader, username, password)
 
     private fun sendRtspResponse(client: PcmClient, response: String) {
         synchronized(client.output) {

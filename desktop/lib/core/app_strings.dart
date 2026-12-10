@@ -148,5 +148,5 @@ class AppStrings {
       ? '调用 regsvr32 注册内置 DirectShow + Win11 MF 虚拟摄像头组件'
       : 'Runs regsvr32 on bundled DirectShow + Win11 MF virtual camera DLLs';
   String get aboutTitle => zh ? '关于 AwaCast' : 'About AwaCast';
-  String get aboutSub => 'AwaCast v1.0.0 · Flutter + flutter_miuix 1.4.0 + Rust awacast-core';
+  String get aboutSub => 'AwaCast v1.1.0 · Flutter + flutter_miuix 1.4.0 + Rust awacast-core';
 }

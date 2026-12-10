@@ -2,9 +2,13 @@ package nl.awa.cast.stream
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.security.SecureRandom
 
 object StreamConfigStore {
     private const val PREFS_NAME = "awacast_settings"
+    private const val INITIAL_AUTH_USER = "awacast"
+    private const val PASSWORD_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+    private val secureRandom = SecureRandom()
 
     private const val KEY_SOURCE = "stream_source_v1"
     private const val KEY_SCREEN_AUDIO_SOURCE = "stream_screen_audio_source"
@@ -43,8 +47,18 @@ object StreamConfigStore {
     private const val KEY_WHIP_ICE_SERVER = "stream_whip_ice_server"
 
     private const val KEY_HTTP_PORT = "stream_http_port"
+    private const val KEY_CONTROL_LOOPBACK_ONLY = "security_control_loopback_only"
+    private const val KEY_INITIAL_AUTH_SEEDED = "security_initial_auth_seeded_v1"
     private const val KEY_JPEG_QUALITY = "jpeg_quality"
     private const val KEY_MJPEG_STANDALONE_RTSP_AUDIO = "stream_mjpeg_standalone_rtsp_audio"
+
+    internal fun generateInitialPassword(length: Int = 12): String {
+        val sb = StringBuilder(length)
+        repeat(length) {
+            sb.append(PASSWORD_ALPHABET[secureRandom.nextInt(PASSWORD_ALPHABET.length)])
+        }
+        return sb.toString()
+    }
 
     // Legacy key from pre-refactor builds
     private const val LEGACY_STREAM_MODE = "stream_mode"
@@ -116,6 +130,42 @@ object StreamConfigStore {
             runCatching { SrtMode.valueOf(name) }.getOrNull()
         } ?: SrtMode.CALLER
 
+        val rtspPassDec = SecretPrefsCipher.decryptDetailed(prefs.getString(KEY_RTSP_PASSWORD, "") ?: "")
+        val srtPassDec = SecretPrefsCipher.decryptDetailed(prefs.getString(KEY_SRT_PASSPHRASE, "") ?: "")
+        val whipTokDec = SecretPrefsCipher.decryptDetailed(prefs.getString(KEY_WHIP_BEARER_TOKEN, "") ?: "")
+
+        var rtspUser = prefs.getString(KEY_RTSP_USERNAME, "") ?: ""
+        var rtspPass = rtspPassDec.value
+        val cleanupEditor = if (rtspPassDec.corrupted || srtPassDec.corrupted || whipTokDec.corrupted) {
+            prefs.edit().apply {
+                if (rtspPassDec.corrupted) remove(KEY_RTSP_PASSWORD)
+                if (srtPassDec.corrupted) remove(KEY_SRT_PASSPHRASE)
+                if (whipTokDec.corrupted) remove(KEY_WHIP_BEARER_TOKEN)
+            }
+        } else {
+            null
+        }
+        cleanupEditor?.apply()
+
+        // Secure-by-default on fresh installs: seed a random per-install credential so :8080 / :8554
+        // are not exposed unauthenticated on shared LANs. Existing installs keep their saved settings.
+        val isFreshInstall = !prefs.contains(KEY_INITIAL_AUTH_SEEDED) &&
+            !prefs.contains(KEY_PROTOCOL) &&
+            !prefs.contains(LEGACY_STREAM_MODE) &&
+            !prefs.contains(KEY_RTSP_USERNAME) &&
+            !prefs.contains(KEY_RTSP_PASSWORD)
+        if (isFreshInstall) {
+            rtspUser = INITIAL_AUTH_USER
+            rtspPass = generateInitialPassword(12)
+            prefs.edit()
+                .putString(KEY_RTSP_USERNAME, rtspUser)
+                .putString(KEY_RTSP_PASSWORD, SecretPrefsCipher.encrypt(rtspPass))
+                .putBoolean(KEY_INITIAL_AUTH_SEEDED, true)
+                .apply()
+        } else if (!prefs.contains(KEY_INITIAL_AUTH_SEEDED)) {
+            prefs.edit().putBoolean(KEY_INITIAL_AUTH_SEEDED, true).apply()
+        }
+
         return StreamConfig(
             source = source,
             protocol = protocol,
@@ -135,20 +185,21 @@ object StreamConfigStore {
             rtspMode = rtspMode,
             rtspPort = prefs.getInt(KEY_RTSP_PORT, 8554),
             rtspPushUrl = prefs.getString(KEY_RTSP_PUSH_URL, "") ?: "",
-            rtspUsername = prefs.getString(KEY_RTSP_USERNAME, "") ?: "",
-            rtspPassword = prefs.getString(KEY_RTSP_PASSWORD, "") ?: "",
+            rtspUsername = rtspUser,
+            rtspPassword = rtspPass,
             srtMode = srtMode,
             srtLatencyMs = prefs.getInt(KEY_SRT_LATENCY_MS, 50),
             srtPort = prefs.getInt(KEY_SRT_PORT, 9000),
             srtPushUrl = prefs.getString(KEY_SRT_PUSH_URL, "") ?: "",
             srtStreamId = prefs.getString(KEY_SRT_STREAM_ID, "") ?: "",
-            srtPassphrase = prefs.getString(KEY_SRT_PASSPHRASE, "") ?: "",
+            srtPassphrase = srtPassDec.value,
             rtmpUrl = prefs.getString(KEY_RTMP_URL, "") ?: "",
             enhancedRtmp = prefs.getBoolean(KEY_ENHANCED_RTMP, true),
             whipUrl = prefs.getString(KEY_WHIP_URL, "") ?: "",
-            whipBearerToken = prefs.getString(KEY_WHIP_BEARER_TOKEN, "") ?: "",
+            whipBearerToken = whipTokDec.value,
             whipIceServer = prefs.getString(KEY_WHIP_ICE_SERVER, "") ?: "",
             httpPort = prefs.getInt(KEY_HTTP_PORT, 8080),
+            controlBindLoopbackOnly = prefs.getBoolean(KEY_CONTROL_LOOPBACK_ONLY, false),
             jpegQuality = prefs.getInt(KEY_JPEG_QUALITY, 80).coerceIn(10, 100),
             mjpegStandaloneRtspAudio = prefs.getBoolean(KEY_MJPEG_STANDALONE_RTSP_AUDIO, false),
         )
@@ -183,19 +234,21 @@ object StreamConfigStore {
             .putInt(KEY_RTSP_PORT, config.rtspPort)
             .putString(KEY_RTSP_PUSH_URL, config.rtspPushUrl)
             .putString(KEY_RTSP_USERNAME, config.rtspUsername)
-            .putString(KEY_RTSP_PASSWORD, config.rtspPassword)
+            .putString(KEY_RTSP_PASSWORD, SecretPrefsCipher.encrypt(config.rtspPassword))
             .putString(KEY_SRT_MODE, config.srtMode.name)
             .putInt(KEY_SRT_LATENCY_MS, config.srtLatencyMs)
             .putInt(KEY_SRT_PORT, config.srtPort)
             .putString(KEY_SRT_PUSH_URL, config.srtPushUrl)
             .putString(KEY_SRT_STREAM_ID, config.srtStreamId)
-            .putString(KEY_SRT_PASSPHRASE, config.srtPassphrase)
+            .putString(KEY_SRT_PASSPHRASE, SecretPrefsCipher.encrypt(config.srtPassphrase))
             .putString(KEY_RTMP_URL, config.rtmpUrl)
             .putBoolean(KEY_ENHANCED_RTMP, config.enhancedRtmp)
             .putString(KEY_WHIP_URL, config.whipUrl)
-            .putString(KEY_WHIP_BEARER_TOKEN, config.whipBearerToken)
+            .putString(KEY_WHIP_BEARER_TOKEN, SecretPrefsCipher.encrypt(config.whipBearerToken))
             .putString(KEY_WHIP_ICE_SERVER, config.whipIceServer)
             .putInt(KEY_HTTP_PORT, config.httpPort)
+            .putBoolean(KEY_CONTROL_LOOPBACK_ONLY, config.controlBindLoopbackOnly)
+            .putBoolean(KEY_INITIAL_AUTH_SEEDED, true)
             .putInt(KEY_JPEG_QUALITY, config.jpegQuality)
             .putBoolean(KEY_MJPEG_STANDALONE_RTSP_AUDIO, config.mjpegStandaloneRtspAudio)
             .apply()

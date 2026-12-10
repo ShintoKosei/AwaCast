@@ -15,12 +15,17 @@
  */
 
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <stdlib.h>
 #include <string.h>
 #include "shared-memory-queue.h"
 #include "tiny-nv12-scale.h"
 
 #define VIDEO_NAME L"AwaCastVideoQueue"
+/* Strictly read-only (GR) for FrameServer (LS), AppContainer (AC), and Win11 LPAC (S-1-15-2-2). */
+#define VIDEO_QUEUE_SDDL L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)(A;;GR;;;LS)(A;;GR;;;AC)(A;;GR;;;S-1-15-2-2)"
+#define MAX_QUEUE_DIM 16384u
 
 enum queue_type {
     SHARED_QUEUE_TYPE_VIDEO,
@@ -46,6 +51,7 @@ struct video_queue {
     HANDLE handle;
     bool ready_to_read;
     struct queue_header *header;
+    size_t mapped_bytes;
     uint64_t *ts[3];
     uint8_t *frame[3];
     long last_inc;
@@ -57,28 +63,62 @@ struct video_queue {
 #define ALIGN_SIZE(size, align) size = (((size) + (align - 1)) & (~(align - 1)))
 #define FRAME_HEADER_SIZE 32
 
+static bool verify_mapping_owned_by_current_user(HANDLE handle)
+{
+    PSID owner_sid = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (GetSecurityInfo(handle, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+                        &owner_sid, NULL, NULL, NULL, &sd) != ERROR_SUCCESS ||
+        owner_sid == NULL || sd == NULL) {
+        if (sd) LocalFree(sd);
+        return false;
+    }
+
+    HANDLE token = NULL;
+    bool owned = false;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        DWORD needed = 0;
+        GetTokenInformation(token, TokenUser, NULL, 0, &needed);
+        if (needed >= sizeof(TOKEN_USER)) {
+            TOKEN_USER *tu = (TOKEN_USER *)malloc(needed);
+            if (tu) {
+                if (GetTokenInformation(token, TokenUser, tu, needed, &needed) &&
+                    tu->User.Sid != NULL) {
+                    owned = EqualSid(owner_sid, tu->User.Sid) != 0;
+                }
+                free(tu);
+            }
+        }
+        CloseHandle(token);
+    }
+    LocalFree(sd);
+    return owned;
+}
+
 video_queue_t *video_queue_create(uint32_t cx, uint32_t cy, uint64_t interval)
 {
     struct video_queue vq = {0};
     struct video_queue *pvq;
-    DWORD frame_size = cx * cy * 3 / 2;
+    if (cx < 4 || cy < 4 || cx > MAX_QUEUE_DIM || cy > MAX_QUEUE_DIM || (cx & 1u) || (cy & 1u)) {
+        return NULL;
+    }
+    uint64_t frame_size_u64 = ((uint64_t)cx * (uint64_t)cy * 3u) / 2u;
+    uint64_t size_u64 = sizeof(struct queue_header);
+    ALIGN_SIZE(size_u64, 32);
+
     uint32_t offset_frame[3];
-    DWORD size;
-
-    size = sizeof(struct queue_header);
-    ALIGN_SIZE(size, 32);
-
-    offset_frame[0] = size;
-    size += frame_size + FRAME_HEADER_SIZE;
-    ALIGN_SIZE(size, 32);
-
-    offset_frame[1] = size;
-    size += frame_size + FRAME_HEADER_SIZE;
-    ALIGN_SIZE(size, 32);
-
-    offset_frame[2] = size;
-    size += frame_size + FRAME_HEADER_SIZE;
-    ALIGN_SIZE(size, 32);
+    for (size_t i = 0; i < 3; i++) {
+        if (size_u64 > 0x7FFFFFFFull) {
+            return NULL;
+        }
+        offset_frame[i] = (uint32_t)size_u64;
+        size_u64 += frame_size_u64 + FRAME_HEADER_SIZE;
+        ALIGN_SIZE(size_u64, 32);
+    }
+    if (size_u64 > 0x7FFFFFFFull) {
+        return NULL;
+    }
+    DWORD size = (DWORD)size_u64;
 
     struct queue_header header = {0};
     header.state = SHARED_QUEUE_STATE_STARTING;
@@ -91,25 +131,28 @@ video_queue_t *video_queue_create(uint32_t cx, uint32_t cy, uint64_t interval)
         header.offsets[i] = offset_frame[i];
     }
 
-    vq.handle = OpenFileMappingW(FILE_MAP_READ, FALSE, VIDEO_NAME);
-    if (vq.handle) {
-        CloseHandle(vq.handle);
-        return NULL;
-    }
-
-    SECURITY_DESCRIPTOR sd;
+    PSECURITY_DESCRIPTOR pSD = NULL;
     SECURITY_ATTRIBUTES sa = {0};
     SECURITY_ATTRIBUTES *psa = NULL;
-    if (InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
-        SetSecurityDescriptorDacl(&sd, TRUE, NULL, FALSE)) {
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            VIDEO_QUEUE_SDDL, SDDL_REVISION_1, &pSD, NULL) &&
+        pSD != NULL) {
         sa.nLength = sizeof(sa);
-        sa.lpSecurityDescriptor = &sd;
+        sa.lpSecurityDescriptor = pSD;
         sa.bInheritHandle = FALSE;
         psa = &sa;
     }
 
     vq.handle = CreateFileMappingW(INVALID_HANDLE_VALUE, psa, PAGE_READWRITE, 0, size, VIDEO_NAME);
+    DWORD create_err = GetLastError();
+    if (pSD != NULL) {
+        LocalFree(pSD);
+    }
     if (!vq.handle) {
+        return NULL;
+    }
+    if (create_err == ERROR_ALREADY_EXISTS && !verify_mapping_owned_by_current_user(vq.handle)) {
+        CloseHandle(vq.handle);
         return NULL;
     }
 
@@ -118,6 +161,14 @@ video_queue_t *video_queue_create(uint32_t cx, uint32_t cy, uint64_t interval)
         CloseHandle(vq.handle);
         return NULL;
     }
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof(mbi));
+    if (VirtualQuery(vq.header, &mbi, sizeof(mbi)) == 0 || mbi.RegionSize < (size_t)size) {
+        UnmapViewOfFile(vq.header);
+        CloseHandle(vq.handle);
+        return NULL;
+    }
+    vq.mapped_bytes = mbi.RegionSize;
     memcpy(vq.header, &header, sizeof(header));
 
     for (size_t i = 0; i < 3; i++) {
@@ -139,28 +190,27 @@ video_queue_t *video_queue_open(void)
 {
     struct video_queue vq = {0};
 
-    vq.handle = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, VIDEO_NAME);
-    if (vq.handle) {
-        vq.header = (struct queue_header *)MapViewOfFile(vq.handle, FILE_MAP_ALL_ACCESS, 0, 0, 0);
-        if (vq.header) {
-            vq.can_write_heartbeat = true;
-        } else {
-            CloseHandle(vq.handle);
-            vq.handle = NULL;
-        }
-    }
-
+    /* Consumers strictly map read-only; never request FILE_MAP_WRITE / FILE_MAP_ALL_ACCESS. */
+    vq.handle = OpenFileMappingW(FILE_MAP_READ, FALSE, VIDEO_NAME);
     if (!vq.handle) {
-        vq.handle = OpenFileMappingW(FILE_MAP_READ, FALSE, VIDEO_NAME);
-        if (!vq.handle) {
-            return NULL;
-        }
-        vq.header = (struct queue_header *)MapViewOfFile(vq.handle, FILE_MAP_READ, 0, 0, 0);
-        if (!vq.header) {
-            CloseHandle(vq.handle);
-            return NULL;
-        }
+        return NULL;
     }
+    vq.header = (struct queue_header *)MapViewOfFile(vq.handle, FILE_MAP_READ, 0, 0, 0);
+    if (!vq.header) {
+        CloseHandle(vq.handle);
+        return NULL;
+    }
+    vq.can_write_heartbeat = false;
+
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof(mbi));
+    if (VirtualQuery(vq.header, &mbi, sizeof(mbi)) == 0 ||
+        mbi.RegionSize < sizeof(struct queue_header)) {
+        UnmapViewOfFile(vq.header);
+        CloseHandle(vq.handle);
+        return NULL;
+    }
+    vq.mapped_bytes = mbi.RegionSize;
 
     struct video_queue *pvq = (struct video_queue *)malloc(sizeof(vq));
     if (!pvq) {
@@ -237,14 +287,41 @@ void video_queue_write(video_queue_t *vq, uint8_t **data, uint32_t *linesize, ui
     qh->state = SHARED_QUEUE_STATE_READY;
 }
 
+static bool video_queue_validate_layout(const struct video_queue *vq)
+{
+    if (!vq || !vq->header || vq->mapped_bytes < sizeof(struct queue_header)) {
+        return false;
+    }
+    uint32_t cx = vq->header->cx;
+    uint32_t cy = vq->header->cy;
+    if (cx < 4 || cy < 4 || cx > MAX_QUEUE_DIM || cy > MAX_QUEUE_DIM || (cx & 1u) || (cy & 1u)) {
+        return false;
+    }
+    uint64_t frame_size = ((uint64_t)cx * (uint64_t)cy * 3u) / 2u;
+    uint64_t mapped = (uint64_t)vq->mapped_bytes;
+    for (size_t i = 0; i < 3; i++) {
+        uint64_t off = (uint64_t)vq->header->offsets[i];
+        if (off < sizeof(struct queue_header)) {
+            return false;
+        }
+        if (off > mapped || FRAME_HEADER_SIZE + frame_size > mapped - off) {
+            return false;
+        }
+    }
+    return true;
+}
+
 enum queue_state video_queue_state(video_queue_t *vq)
 {
-    if (!vq) {
+    if (!vq || !vq->header) {
         return SHARED_QUEUE_STATE_INVALID;
     }
 
     enum queue_state state = (enum queue_state)vq->header->state;
     if (!vq->ready_to_read && state == SHARED_QUEUE_STATE_READY) {
+        if (!video_queue_validate_layout(vq)) {
+            return SHARED_QUEUE_STATE_INVALID;
+        }
         for (size_t i = 0; i < 3; i++) {
             size_t off = vq->header->offsets[i];
             vq->ts[i] = (uint64_t *)(((uint8_t *)vq->header) + off);
@@ -258,6 +335,9 @@ enum queue_state video_queue_state(video_queue_t *vq)
 
 bool video_queue_read(video_queue_t *vq, nv12_scale_t *scale, void *dst, uint64_t *ts)
 {
+    if (!vq || !vq->header || !vq->ready_to_read) {
+        return false;
+    }
     struct queue_header *qh = vq->header;
     long inc = qh->read_idx;
 

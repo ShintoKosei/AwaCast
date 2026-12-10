@@ -330,6 +330,7 @@ class PreviewPage extends StatelessWidget {
             : MjpegStreamView(
                 url: controller.previewStreamUrl,
                 active: previewActive,
+                headers: controller.coreAuthHeaders,
                 placeholder: idlePlaceholder,
               );
 

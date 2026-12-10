@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
@@ -45,6 +46,44 @@ class AwcController extends ChangeNotifier {
   int? _port;
   Timer? _pollTimer;
   final http.Client _http = http.Client();
+  final String _coreToken = generateSecureToken(32);
+
+  static String generateSecureToken([int numBytes = 32]) {
+    final rng = Random.secure();
+    final buf = StringBuffer();
+    for (int i = 0; i < numBytes; i++) {
+      buf.write(rng.nextInt(256).toRadixString(16).padLeft(2, '0'));
+    }
+    return buf.toString();
+  }
+
+  static String generateReceiverPassword([int length = 16]) {
+    const alphabet =
+        'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+    final rng = Random.secure();
+    final buf = StringBuffer();
+    for (int i = 0; i < length; i++) {
+      buf.write(alphabet[rng.nextInt(alphabet.length)]);
+    }
+    return buf.toString();
+  }
+
+  Map<String, String> get coreAuthHeaders => {
+        'X-AwaCast-Token': _coreToken,
+      };
+
+  Map<String, String> buildPhoneAuthHeaders({bool jsonContent = false}) {
+    final headers = <String, String>{};
+    if (jsonContent) {
+      headers['Content-Type'] = 'application/json';
+    }
+    final user = rtspUsername.trim();
+    if (user.isNotEmpty && rtspPassword.isNotEmpty) {
+      final token = base64Encode(utf8.encode('$user:$rtspPassword'));
+      headers['Authorization'] = 'Basic $token';
+    }
+    return headers;
+  }
 
   bool backendReady = false;
   String? statusBanner;
@@ -91,8 +130,13 @@ class AwcController extends ChangeNotifier {
   int receiverSrtLatencyMs = 50;
   String receiverPath = 'awacast';
   String receiverSrtPassphrase = '';
-  String receiverAuthUser = '';
-  String receiverAuthPass = '';
+  // Secure default: pre-populate a per-session random publish credential for LAN MediaMTX ingest.
+  // Users may regenerate or explicitly clear both fields to allow unauthenticated LAN publishing.
+  String receiverAuthUser = 'awacast';
+  String receiverAuthPass = generateReceiverPassword(16);
+  bool receiverBindLoopbackOnly = false;
+  bool receiverAuthEnabled = false;
+  bool phoneAuthRequired = false;
   String receiverLocalIp = '';
   String? receiverUsbTetherIp;
   String receiverPushUrl = '';
@@ -255,6 +299,8 @@ class AwcController extends ChangeNotifier {
     try {
       final completer = Completer<int>();
       final env = Map<String, String>.from(Platform.environment);
+      // Pass per-session secret via child environment (never CLI args) so process listings cannot read it.
+      env['AWACAST_CORE_TOKEN'] = _coreToken;
       final ffmpegDir = env['FFMPEG_DIR'];
       if (ffmpegDir != null && ffmpegDir.isNotEmpty) {
         final ffmpegBin = '$ffmpegDir${Platform.pathSeparator}bin';
@@ -292,7 +338,7 @@ class AwcController extends ChangeNotifier {
     if (!backendReady || _port == null) return null;
     try {
       final r = await _http
-          .get(Uri.parse('$baseUrl$path'))
+          .get(Uri.parse('$baseUrl$path'), headers: coreAuthHeaders)
           .timeout(const Duration(seconds: 4));
       if (r.statusCode == 200) {
         final decoded = jsonDecode(r.body);
@@ -306,7 +352,7 @@ class AwcController extends ChangeNotifier {
     if (!backendReady || _port == null) return null;
     try {
       final r = await _http
-          .get(Uri.parse('$baseUrl$path'))
+          .get(Uri.parse('$baseUrl$path'), headers: coreAuthHeaders)
           .timeout(const Duration(seconds: 10));
       if (r.statusCode == 200) return jsonDecode(r.body);
     } catch (_) {}
@@ -320,7 +366,10 @@ class AwcController extends ChangeNotifier {
       final r = await _http
           .post(
             Uri.parse('$baseUrl$path'),
-            headers: const {'Content-Type': 'application/json'},
+            headers: {
+              'Content-Type': 'application/json',
+              ...coreAuthHeaders,
+            },
             body: jsonEncode(body),
           )
           .timeout(timeout);
@@ -572,6 +621,11 @@ class AwcController extends ChangeNotifier {
     receiverError = rec['error'] as String?;
     adbReverseActive = (rec['adb_reverse_active'] as bool?) ?? false;
     adbReverseDeviceId = rec['adb_reverse_device'] as String?;
+    receiverAuthEnabled = (rec['auth_enabled'] as bool?) ?? false;
+    if (receiverRunning) {
+      receiverBindLoopbackOnly =
+          (rec['bind_loopback_only'] as bool?) ?? receiverBindLoopbackOnly;
+    }
     // Prevent state tearing: if receiver is running cleanly, clear any stale error banner.
     if (receiverRunning && receiverError == null) {
       if (statusBanner != null &&
@@ -598,6 +652,26 @@ class AwcController extends ChangeNotifier {
 
   void setReceiverProtocol(String proto) {
     receiverProtocol = proto;
+    notifyListeners();
+  }
+
+  void regenerateReceiverCredentials() {
+    if (receiverAuthUser.trim().isEmpty) {
+      receiverAuthUser = 'awacast';
+    }
+    receiverAuthPass = generateReceiverPassword(16);
+    notifyListeners();
+  }
+
+  void clearReceiverCredentials() {
+    receiverAuthUser = '';
+    receiverAuthPass = '';
+    notifyListeners();
+  }
+
+  void setReceiverBindLoopbackOnly(bool value) {
+    if (receiverBindLoopbackOnly == value) return;
+    receiverBindLoopbackOnly = value;
     notifyListeners();
   }
 
@@ -651,6 +725,7 @@ class AwcController extends ChangeNotifier {
         'srt_passphrase': receiverSrtPassphrase,
         'auth_user': receiverAuthUser.trim(),
         'auth_pass': receiverAuthPass,
+        'bind_loopback_only': receiverBindLoopbackOnly,
       }, timeout: const Duration(seconds: 6));
       final rec = res?['receiver'] as Map<String, dynamic>?;
       if (rec != null) _applyReceiverSnapshot(rec);
@@ -1028,9 +1103,11 @@ class AwcController extends ChangeNotifier {
   // Phone HTTP camera controls (controlPort, default 8080)
   // Matches Android `VideoStreamServer.kt`: GET /features, GET /settings, POST /settings.
   Future<void> _syncPhoneFeatures({bool syncSettings = false}) async {
+    final authHeaders = buildPhoneAuthHeaders();
     try {
       final r = await _http
-          .get(Uri.parse('http://$hostIp:$controlPort/features'))
+          .get(Uri.parse('http://$hostIp:$controlPort/features'),
+              headers: authHeaders)
           .timeout(const Duration(seconds: 2));
       if (r.statusCode == 200) {
         final m = jsonDecode(r.body) as Map<String, dynamic>;
@@ -1045,6 +1122,7 @@ class AwcController extends ChangeNotifier {
         final rawSrc = (m['input_source'] as String?)?.toLowerCase();
         final resolvedSrc = rawSrc == 'screen' ? 'screen' : 'camera';
         final prevCtl = cameraControlAvailable;
+        phoneAuthRequired = (m['auth_required'] as bool?) ?? false;
         inputSource = resolvedSrc;
         cameraControlAvailable = resolvedSrc != 'screen';
         if (syncSettings || prevSource != inputSource || prevCtl != cameraControlAvailable) {
@@ -1061,7 +1139,8 @@ class AwcController extends ChangeNotifier {
     if (syncSettings) {
       try {
         final sr = await _http
-            .get(Uri.parse('http://$hostIp:$controlPort/settings'))
+            .get(Uri.parse('http://$hostIp:$controlPort/settings'),
+                headers: authHeaders)
             .timeout(const Duration(seconds: 2));
         if (sr.statusCode == 200) {
           final sm = jsonDecode(sr.body) as Map<String, dynamic>;
@@ -1069,6 +1148,11 @@ class AwcController extends ChangeNotifier {
           flashOn = (sm['flash'] as bool?) ?? flashOn;
           exposure = ((sm['exposure_index'] as num?) ?? exposure).toDouble();
           manualFocus = ((sm['focus_mode'] as num?) ?? 0).toInt() == 1;
+          notifyListeners();
+        } else if (sr.statusCode == 401) {
+          cameraControlAvailable = false;
+          phoneAuthRequired = true;
+          statusBanner = '手机端已启用鉴权，请在连接设置中填写匹配的用户名和密码';
           notifyListeners();
         }
       } catch (e) {
@@ -1083,14 +1167,19 @@ class AwcController extends ChangeNotifier {
       final r = await _http
           .post(
             uri,
-            headers: const {'Content-Type': 'application/json'},
+            headers: buildPhoneAuthHeaders(jsonContent: true),
             body: jsonEncode(body),
           )
           .timeout(const Duration(seconds: 3));
       if (r.statusCode >= 200 && r.statusCode < 300) {
         return true;
       }
-      debugPrint('[control] POST $uri -> HTTP ${r.statusCode}: ${r.body}');
+      if (r.statusCode == 401) {
+        phoneAuthRequired = true;
+        statusBanner = '手机端鉴权失败 (HTTP 401)，请检查用户名和密码';
+        notifyListeners();
+      }
+      debugPrint('[control] POST $uri -> HTTP ${r.statusCode}');
       return false;
     } catch (e) {
       debugPrint('[control] POST $uri failed: $e');

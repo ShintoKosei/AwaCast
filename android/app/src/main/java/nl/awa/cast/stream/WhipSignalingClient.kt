@@ -27,6 +27,14 @@ class WhipSignalingException(
 object WhipSignalingClient {
     const val DEFAULT_CONNECT_TIMEOUT_MS = 5_000
     const val DEFAULT_READ_TIMEOUT_MS = 8_000
+    const val MAX_REDIRECTS = 3
+
+    private fun isRedirectStatus(code: Int): Boolean =
+        code == HttpURLConnection.HTTP_MOVED_PERM ||
+            code == HttpURLConnection.HTTP_MOVED_TEMP ||
+            code == HttpURLConnection.HTTP_SEE_OTHER ||
+            code == 307 ||
+            code == 308
 
     @Throws(WhipSignalingException::class, IOException::class)
     fun postOffer(
@@ -36,51 +44,74 @@ object WhipSignalingClient {
         connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
         readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
     ): WhipSessionAnswer {
-        val trimmedUrl = whipUrl.trim()
-        if (trimmedUrl.isEmpty()) {
+        val initialUrl = whipUrl.trim()
+        if (initialUrl.isEmpty()) {
             throw WhipSignalingException(0, "WHIP endpoint URL is empty")
         }
-
-        val conn = (URL(trimmedUrl).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = connectTimeoutMs
-            readTimeout = readTimeoutMs
-            doOutput = true
-            doInput = true
-            instanceFollowRedirects = true
-            setRequestProperty("Content-Type", "application/sdp")
-            setRequestProperty("Accept", "application/sdp")
-            if (bearerToken.isNotBlank()) {
-                setRequestProperty("Authorization", "Bearer ${bearerToken.trim()}")
-            }
+        if (parseAllowedHttpUri(initialUrl) == null) {
+            throw WhipSignalingException(0, "WHIP endpoint URL must use http:// or https://")
         }
 
-        try {
-            val offerBytes = offerSdp.toByteArray(Charsets.UTF_8)
-            conn.setFixedLengthStreamingMode(offerBytes.size)
-            conn.outputStream.use { it.write(offerBytes) }
+        val offerBytes = offerSdp.toByteArray(Charsets.UTF_8)
+        var currentUrl = initialUrl
+        var redirects = 0
 
-            val code = conn.responseCode
-            val body = readResponseBody(conn, isError = code !in 200..299)
-            if (code == HttpURLConnection.HTTP_UNAUTHORIZED || code == HttpURLConnection.HTTP_FORBIDDEN) {
-                throw WhipSignalingException(code, "WHIP auth failed (HTTP $code): ${body.take(160)}")
-            }
-            if (code != HttpURLConnection.HTTP_CREATED && code != HttpURLConnection.HTTP_OK) {
-                throw WhipSignalingException(code, "WHIP POST rejected (HTTP $code): ${body.take(200)}")
-            }
-            if (body.isBlank() || !body.contains("v=0")) {
-                throw WhipSignalingException(code, "WHIP response did not contain a valid SDP Answer")
+        while (true) {
+            val parsedUri = parseAllowedHttpUri(currentUrl)
+                ?: throw WhipSignalingException(0, "WHIP redirect target has disallowed scheme")
+            val conn = (parsedUri.toURL().openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                doOutput = true
+                doInput = true
+                // Handle redirects manually so Authorization: Bearer never leaks cross-origin and hops are bounded.
+                instanceFollowRedirects = false
+                setRequestProperty("Content-Type", "application/sdp")
+                setRequestProperty("Accept", "application/sdp")
+                if (bearerToken.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${bearerToken.trim()}")
+                }
             }
 
-            val rawLocation = conn.getHeaderField("Location")
-            val resolvedLocation = resolveLocation(trimmedUrl, rawLocation)
-            return WhipSessionAnswer(
-                answerSdp = body,
-                resourceUrl = resolvedLocation,
-                statusCode = code,
-            )
-        } finally {
-            conn.disconnect()
+            try {
+                conn.setFixedLengthStreamingMode(offerBytes.size)
+                conn.outputStream.use { it.write(offerBytes) }
+
+                val code = conn.responseCode
+                if (isRedirectStatus(code)) {
+                    val rawLoc = conn.getHeaderField("Location")
+                    if (redirects >= MAX_REDIRECTS) {
+                        throw WhipSignalingException(code, "WHIP exceeded max redirects ($MAX_REDIRECTS)")
+                    }
+                    val nextUrl = resolveLocation(currentUrl, rawLoc)
+                        ?: throw WhipSignalingException(code, "WHIP blocked cross-origin or invalid redirect")
+                    currentUrl = nextUrl
+                    redirects++
+                    continue
+                }
+
+                val body = readResponseBody(conn, isError = code !in 200..299)
+                if (code == HttpURLConnection.HTTP_UNAUTHORIZED || code == HttpURLConnection.HTTP_FORBIDDEN) {
+                    throw WhipSignalingException(code, "WHIP auth failed (HTTP $code): ${body.take(160)}")
+                }
+                if (code != HttpURLConnection.HTTP_CREATED && code != HttpURLConnection.HTTP_OK) {
+                    throw WhipSignalingException(code, "WHIP POST rejected (HTTP $code): ${body.take(200)}")
+                }
+                if (body.isBlank() || !body.contains("v=0")) {
+                    throw WhipSignalingException(code, "WHIP response did not contain a valid SDP Answer")
+                }
+
+                val rawLocation = conn.getHeaderField("Location")
+                val resolvedLocation = resolveLocation(currentUrl, rawLocation)
+                return WhipSessionAnswer(
+                    answerSdp = body,
+                    resourceUrl = resolvedLocation,
+                    statusCode = code,
+                )
+            } finally {
+                conn.disconnect()
+            }
         }
     }
 
@@ -91,30 +122,65 @@ object WhipSignalingClient {
         connectTimeoutMs: Int = 3_000,
         readTimeoutMs: Int = 3_000,
     ): Int {
-        val trimmed = resourceUrl.trim()
-        if (trimmed.isEmpty()) return 0
-        val conn = (URL(trimmed).openConnection() as HttpURLConnection).apply {
-            requestMethod = "DELETE"
-            connectTimeout = connectTimeoutMs
-            readTimeout = readTimeoutMs
-            if (bearerToken.isNotBlank()) {
-                setRequestProperty("Authorization", "Bearer ${bearerToken.trim()}")
+        var currentUrl = resourceUrl.trim()
+        if (currentUrl.isEmpty()) return 0
+        var redirects = 0
+
+        while (true) {
+            val parsedUri = parseAllowedHttpUri(currentUrl) ?: return 0
+            val conn = (parsedUri.toURL().openConnection() as HttpURLConnection).apply {
+                requestMethod = "DELETE"
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                instanceFollowRedirects = false
+                if (bearerToken.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${bearerToken.trim()}")
+                }
             }
-        }
-        return try {
-            conn.responseCode
-        } finally {
-            conn.disconnect()
+            val code = try {
+                conn.responseCode
+            } finally {
+                conn.disconnect()
+            }
+            if (isRedirectStatus(code)) {
+                if (redirects >= MAX_REDIRECTS) return 0
+                val nextUrl = resolveLocation(currentUrl, conn.getHeaderField("Location")) ?: return 0
+                currentUrl = nextUrl
+                redirects++
+                continue
+            }
+            return code
         }
     }
 
-    /** Resolves relative or absolute RFC 9725 `Location` headers against the original WHIP URL. */
+    internal fun normalizedPort(uri: URI): Int = when {
+        uri.port != -1 -> uri.port
+        uri.scheme.equals("https", ignoreCase = true) -> 443
+        else -> 80
+    }
+
+    internal fun parseAllowedHttpUri(raw: String): URI? = runCatching {
+        val uri = URI(raw.trim())
+        val scheme = uri.scheme?.lowercase()
+        if ((scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()) uri else null
+    }.getOrNull()
+
+    /**
+     * Resolves relative or absolute RFC 9725 `Location` headers against [baseWhipUrl].
+     * Strictly enforces same-origin (scheme, host, port) so a malicious server cannot
+     * redirect DELETE requests with the caller's Bearer token to an external host.
+     */
     fun resolveLocation(baseWhipUrl: String, locationHeader: String?): String? {
         val raw = locationHeader?.trim().orEmpty()
         if (raw.isEmpty()) return null
-        return runCatching {
-            URI(baseWhipUrl.trim()).resolve(raw).toString()
-        }.getOrNull()
+        val base = parseAllowedHttpUri(baseWhipUrl) ?: return null
+        val resolved = runCatching { base.resolve(raw) }.getOrNull() ?: return null
+        val scheme = resolved.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return null
+        if (!scheme.equals(base.scheme, ignoreCase = true)) return null
+        if (!resolved.host.equals(base.host, ignoreCase = true)) return null
+        if (normalizedPort(resolved) != normalizedPort(base)) return null
+        return resolved.toString()
     }
 
     private fun readResponseBody(conn: HttpURLConnection, isError: Boolean): String {

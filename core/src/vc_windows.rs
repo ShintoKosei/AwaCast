@@ -28,19 +28,44 @@ mod win32 {
 
     pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
     pub const PAGE_READWRITE: DWORD = 0x04;
+    pub const FILE_MAP_READ: DWORD = 0x0004;
     pub const FILE_MAP_ALL_ACCESS: DWORD = 0x000F_001F;
-    pub const SECURITY_DESCRIPTOR_REVISION: DWORD = 1;
-
-    #[repr(C)]
-    pub struct SECURITY_DESCRIPTOR {
-        pub data: [u8; 64],
-    }
+    pub const SDDL_REVISION_1: DWORD = 1;
+    pub const ERROR_ALREADY_EXISTS: DWORD = 183;
+    pub const SE_KERNEL_OBJECT: DWORD = 6;
+    pub const OWNER_SECURITY_INFORMATION: DWORD = 0x0000_0001;
+    pub const TOKEN_QUERY: DWORD = 0x0008;
+    pub const TOKEN_USER_INFO_CLASS: DWORD = 1;
 
     #[repr(C)]
     pub struct SECURITY_ATTRIBUTES {
         pub nLength: DWORD,
         pub lpSecurityDescriptor: *mut c_void,
         pub bInheritHandle: BOOL,
+    }
+
+    #[repr(C)]
+    pub struct MEMORY_BASIC_INFORMATION {
+        pub BaseAddress: *mut c_void,
+        pub AllocationBase: *mut c_void,
+        pub AllocationProtect: DWORD,
+        #[cfg(target_pointer_width = "64")]
+        pub PartitionId: u16,
+        pub RegionSize: usize,
+        pub State: DWORD,
+        pub Protect: DWORD,
+        pub Type: DWORD,
+    }
+
+    #[repr(C)]
+    pub struct SID_AND_ATTRIBUTES {
+        pub Sid: *mut c_void,
+        pub Attributes: DWORD,
+    }
+
+    #[repr(C)]
+    pub struct TOKEN_USER {
+        pub User: SID_AND_ATTRIBUTES,
     }
 
     #[repr(C)]
@@ -63,6 +88,11 @@ mod win32 {
             dwMaximumSizeLow: DWORD,
             lpName: LPCWSTR,
         ) -> HANDLE;
+        pub fn OpenFileMappingW(
+            dwDesiredAccess: DWORD,
+            bInheritHandle: BOOL,
+            lpName: LPCWSTR,
+        ) -> HANDLE;
         pub fn MapViewOfFile(
             hFileMappingObject: HANDLE,
             dwDesiredAccess: DWORD,
@@ -70,8 +100,16 @@ mod win32 {
             dwFileOffsetLow: DWORD,
             dwNumberOfBytesToMap: usize,
         ) -> *mut c_void;
+        pub fn VirtualQuery(
+            lpAddress: *const c_void,
+            lpBuffer: *mut MEMORY_BASIC_INFORMATION,
+            dwLength: usize,
+        ) -> usize;
         pub fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> BOOL;
         pub fn CloseHandle(hObject: HANDLE) -> BOOL;
+        pub fn GetCurrentProcess() -> HANDLE;
+        pub fn GetLastError() -> DWORD;
+        pub fn LocalFree(hMem: *mut c_void) -> *mut c_void;
         pub fn LoadLibraryW(lpLibFileName: LPCWSTR) -> HMODULE;
         pub fn GetModuleHandleW(lpModuleName: LPCWSTR) -> HMODULE;
         pub fn GetProcAddress(hModule: HMODULE, lpProcName: LPCSTR) -> *mut c_void;
@@ -82,16 +120,35 @@ mod win32 {
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
-        pub fn InitializeSecurityDescriptor(
-            pSecurityDescriptor: *mut SECURITY_DESCRIPTOR,
-            dwRevision: DWORD,
+        pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            StringSecurityDescriptor: LPCWSTR,
+            StringSDRevision: DWORD,
+            SecurityDescriptor: *mut *mut c_void,
+            SecurityDescriptorSize: *mut DWORD,
         ) -> BOOL;
-        pub fn SetSecurityDescriptorDacl(
-            pSecurityDescriptor: *mut SECURITY_DESCRIPTOR,
-            bDaclPresent: BOOL,
-            pDacl: *mut c_void,
-            bDaclDefaulted: BOOL,
+        pub fn GetSecurityInfo(
+            handle: HANDLE,
+            ObjectType: DWORD,
+            SecurityInfo: DWORD,
+            ppsidOwner: *mut *mut c_void,
+            ppsidGroup: *mut *mut c_void,
+            ppDacl: *mut *mut c_void,
+            ppSacl: *mut *mut c_void,
+            ppSecurityDescriptor: *mut *mut c_void,
+        ) -> DWORD;
+        pub fn OpenProcessToken(
+            ProcessHandle: HANDLE,
+            DesiredAccess: DWORD,
+            TokenHandle: *mut HANDLE,
         ) -> BOOL;
+        pub fn GetTokenInformation(
+            TokenHandle: HANDLE,
+            TokenInformationClass: DWORD,
+            TokenInformation: *mut c_void,
+            TokenInformationLength: DWORD,
+            ReturnLength: *mut DWORD,
+        ) -> BOOL;
+        pub fn EqualSid(pSid1: *mut c_void, pSid2: *mut c_void) -> BOOL;
     }
 }
 
@@ -171,6 +228,80 @@ struct VideoQueueWriter {
 
 unsafe impl Send for VideoQueueWriter {}
 
+// Scoped read-only consumer DACL: full access for SYSTEM/Admins/Interactive User,
+// strictly READ-ONLY (GR) for LOCAL SERVICE (Win11 FrameServer), AppContainer (AC),
+// and Win11 LPAC sandboxes (S-1-15-2-2). Prevents low-privilege consumers from mutating queue memory.
+const VIDEO_QUEUE_SDDL: &str =
+    "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)(A;;GR;;;LS)(A;;GR;;;AC)(A;;GR;;;S-1-15-2-2)";
+
+/// Verifies that an existing kernel Section handle is owned by the current process user SID
+/// so restarts can safely reuse a section still held open by OBS/Zoom/FrameServer while
+/// rejecting name-squatting by other accounts.
+fn is_mapping_owned_by_current_user(handle: win32::HANDLE) -> bool {
+    unsafe {
+        let mut owner_sid: *mut std::ffi::c_void = ptr::null_mut();
+        let mut sd: *mut std::ffi::c_void = ptr::null_mut();
+        let rc = win32::GetSecurityInfo(
+            handle,
+            win32::SE_KERNEL_OBJECT,
+            win32::OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut sd,
+        );
+        if rc != 0 || owner_sid.is_null() || sd.is_null() {
+            if !sd.is_null() {
+                win32::LocalFree(sd);
+            }
+            return false;
+        }
+
+        let mut token: win32::HANDLE = ptr::null_mut();
+        if win32::OpenProcessToken(
+            win32::GetCurrentProcess(),
+            win32::TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            win32::LocalFree(sd);
+            return false;
+        }
+
+        let mut needed: win32::DWORD = 0;
+        win32::GetTokenInformation(
+            token,
+            win32::TOKEN_USER_INFO_CLASS,
+            ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+        let owned = if needed as usize >= std::mem::size_of::<win32::TOKEN_USER>() {
+            let mut buf = vec![0u8; needed as usize];
+            if win32::GetTokenInformation(
+                token,
+                win32::TOKEN_USER_INFO_CLASS,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            ) != 0
+            {
+                let tu = &*(buf.as_ptr() as *const win32::TOKEN_USER);
+                !tu.User.Sid.is_null() && win32::EqualSid(owner_sid, tu.User.Sid) != 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        win32::CloseHandle(token);
+        win32::LocalFree(sd);
+        owned
+    }
+}
+
 impl VideoQueueWriter {
     fn create(cx: u32, cy: u32, interval: u64) -> Result<Self, String> {
         let cx = align4(cx);
@@ -185,17 +316,20 @@ impl VideoQueueWriter {
         }
 
         let name = wide_null(VIDEO_QUEUE_NAME);
+        let sddl_w = wide_null(VIDEO_QUEUE_SDDL);
         unsafe {
-            let mut sd = std::mem::zeroed::<win32::SECURITY_DESCRIPTOR>();
+            let mut sd_ptr: *mut std::ffi::c_void = ptr::null_mut();
             let mut sa = std::mem::zeroed::<win32::SECURITY_ATTRIBUTES>();
-            let psa = if win32::InitializeSecurityDescriptor(
-                &mut sd,
-                win32::SECURITY_DESCRIPTOR_REVISION,
+            let psa = if win32::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                win32::SDDL_REVISION_1,
+                &mut sd_ptr,
+                ptr::null_mut(),
             ) != 0
-                && win32::SetSecurityDescriptorDacl(&mut sd, 1, ptr::null_mut(), 0) != 0
+                && !sd_ptr.is_null()
             {
                 sa.nLength = std::mem::size_of::<win32::SECURITY_ATTRIBUTES>() as u32;
-                sa.lpSecurityDescriptor = (&mut sd as *mut win32::SECURITY_DESCRIPTOR).cast();
+                sa.lpSecurityDescriptor = sd_ptr;
                 sa.bInheritHandle = 0;
                 &sa as *const win32::SECURITY_ATTRIBUTES
             } else {
@@ -210,14 +344,44 @@ impl VideoQueueWriter {
                 size as u32,
                 name.as_ptr(),
             );
+            let create_err = win32::GetLastError();
+            if !sd_ptr.is_null() {
+                win32::LocalFree(sd_ptr);
+            }
             if handle.is_null() {
                 return Err("CreateFileMappingW(AwaCastVideoQueue) failed".to_string());
+            }
+            // If consumers (OBS/Zoom/FrameServer) kept the section alive across a restart,
+            // verify ownership belongs to the current user SID before safely reusing it.
+            let reused_existing = create_err == win32::ERROR_ALREADY_EXISTS;
+            if reused_existing && !is_mapping_owned_by_current_user(handle) {
+                win32::CloseHandle(handle);
+                return Err(
+                    "AwaCastVideoQueue already exists and is not owned by the current user"
+                        .to_string(),
+                );
             }
 
             let base = win32::MapViewOfFile(handle, win32::FILE_MAP_ALL_ACCESS, 0, 0, 0) as *mut u8;
             if base.is_null() {
                 win32::CloseHandle(handle);
                 return Err("MapViewOfFile(AwaCastVideoQueue) failed".to_string());
+            }
+
+            // Always verify actual mapped RegionSize >= required queue size before writing.
+            let mut mbi = std::mem::zeroed::<win32::MEMORY_BASIC_INFORMATION>();
+            let qlen = win32::VirtualQuery(
+                base.cast(),
+                &mut mbi,
+                std::mem::size_of::<win32::MEMORY_BASIC_INFORMATION>(),
+            );
+            if qlen == 0 || mbi.RegionSize < size {
+                win32::UnmapViewOfFile(base.cast());
+                win32::CloseHandle(handle);
+                return Err(format!(
+                    "AwaCastVideoQueue mapped region too small ({} < {size})",
+                    mbi.RegionSize
+                ));
             }
 
             ptr::write_bytes(base, 0, std::mem::size_of::<QueueHeader>());
@@ -909,13 +1073,30 @@ mod tests {
     }
 
     #[test]
-    fn nv12_queue_writer_creates_and_writes_planes() {
-        let mut q = VideoQueueWriter::create(320, 180, 333_333).expect("create AwaCastVideoQueue");
+    fn nv12_queue_writer_creates_writes_and_safely_reuses_while_consumer_open() {
+        let mut q1 = VideoQueueWriter::create(320, 180, 333_333).expect("create AwaCastVideoQueue");
         let y = vec![100u8; 320 * 180];
         let uv = vec![128u8; 320 * 90];
-        q.write_nv12(&y, 320, &uv, 320, 12345);
-        assert_eq!(q.header().state.load(Ordering::Acquire), SHARED_QUEUE_STATE_READY);
-        assert_eq!(q.header().read_idx.load(Ordering::Acquire), 1);
+        q1.write_nv12(&y, 320, &uv, 320, 12345);
+        assert_eq!(q1.header().state.load(Ordering::Acquire), SHARED_QUEUE_STATE_READY);
+        assert_eq!(q1.header().read_idx.load(Ordering::Acquire), 1);
+
+        // Simulate OBS/Zoom/FrameServer holding a read-only handle across a core restart.
+        let name = wide_null(VIDEO_QUEUE_NAME);
+        let reader_handle = unsafe { win32::OpenFileMappingW(win32::FILE_MAP_READ, 0, name.as_ptr()) };
+        assert!(!reader_handle.is_null(), "read-only consumer must be able to open section");
+
+        // Drop old writer while consumer still holds the section open, then recreate.
+        drop(q1);
+        let mut q2 = VideoQueueWriter::create(320, 180, 333_333)
+            .expect("restart must safely reuse current-user-owned section");
+        q2.write_nv12(&y, 320, &uv, 320, 67890);
+        assert_eq!(q2.header().state.load(Ordering::Acquire), SHARED_QUEUE_STATE_READY);
+        assert_eq!(q2.header().read_idx.load(Ordering::Acquire), 1);
+
+        unsafe {
+            win32::CloseHandle(reader_handle);
+        }
     }
 
     #[test]

@@ -699,7 +699,8 @@ class CameraViewModel : ViewModel() {
                 rtsp_port = if (currentMode == StreamMode.H264_RTSP) _streamConfig.value.rtspPort else null,
                 fps = s.targetFps,
                 input_source = if (_streamConfig.value.source == StreamSource.SCREEN) "screen" else "camera",
-                encode_latency_ms = if (currentMode == StreamMode.MJPEG) measuredEncodeMs else _streamStats.value.encodeLatencyMs
+                encode_latency_ms = if (currentMode == StreamMode.MJPEG) measuredEncodeMs else _streamStats.value.encodeLatencyMs,
+                auth_required = _streamConfig.value.rtspUsername.isNotBlank() && _streamConfig.value.rtspPassword.isNotBlank()
             )
         }
 
@@ -892,7 +893,15 @@ class CameraViewModel : ViewModel() {
             }
         }
 
-        VideoStreamServer.start(8080)
+        VideoStreamServer.authProvider = {
+            val cfg = _streamConfig.value
+            cfg.rtspUsername.trim() to cfg.rtspPassword
+        }
+
+        VideoStreamServer.start(
+            port = 8080,
+            host = if (_streamConfig.value.controlBindLoopbackOnly) "127.0.0.1" else "0.0.0.0"
+        )
         StreamForegroundService.onStopRequested = {
             mainHandler.post {
                 if (_isServerRunning.value) toggleServer()
@@ -1112,6 +1121,14 @@ class CameraViewModel : ViewModel() {
     fun setRtspPushUrl(url: String) = updateStreamConfig { it.copy(rtspPushUrl = url.trim()) }
     fun setRtspAuth(username: String, password: String) = updateStreamConfig {
         it.copy(rtspUsername = username.trim(), rtspPassword = password)
+    }
+
+    fun setControlBindLoopbackOnly(enabled: Boolean) {
+        updateStreamConfig { it.copy(controlBindLoopbackOnly = enabled) }
+        VideoStreamServer.restart(
+            port = 8080,
+            host = if (enabled) "127.0.0.1" else "0.0.0.0"
+        )
     }
 
     fun setSrtMode(mode: SrtMode) = updateStreamConfig { it.copy(srtMode = mode) }
