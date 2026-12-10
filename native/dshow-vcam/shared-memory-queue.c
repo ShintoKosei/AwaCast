@@ -78,15 +78,30 @@ static bool verify_mapping_owned_by_current_user(HANDLE handle)
     bool owned = false;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
         DWORD needed = 0;
-        GetTokenInformation(token, TokenUser, NULL, 0, &needed);
-        if (needed >= sizeof(TOKEN_USER)) {
-            TOKEN_USER *tu = (TOKEN_USER *)malloc(needed);
-            if (tu) {
-                if (GetTokenInformation(token, TokenUser, tu, needed, &needed) &&
-                    tu->User.Sid != NULL) {
-                    owned = EqualSid(owner_sid, tu->User.Sid) != 0;
+        /* Check TokenOwner first (elevated admin tokens create objects owned by BUILTIN\Administrators). */
+        GetTokenInformation(token, TokenOwner, NULL, 0, &needed);
+        if (needed >= sizeof(TOKEN_OWNER)) {
+            TOKEN_OWNER *to = (TOKEN_OWNER *)malloc(needed);
+            if (to) {
+                if (GetTokenInformation(token, TokenOwner, to, needed, &needed) &&
+                    to->Owner != NULL && EqualSid(owner_sid, to->Owner) != 0) {
+                    owned = true;
                 }
-                free(tu);
+                free(to);
+            }
+        }
+        if (!owned) {
+            needed = 0;
+            GetTokenInformation(token, TokenUser, NULL, 0, &needed);
+            if (needed >= sizeof(TOKEN_USER)) {
+                TOKEN_USER *tu = (TOKEN_USER *)malloc(needed);
+                if (tu) {
+                    if (GetTokenInformation(token, TokenUser, tu, needed, &needed) &&
+                        tu->User.Sid != NULL && EqualSid(owner_sid, tu->User.Sid) != 0) {
+                        owned = true;
+                    }
+                    free(tu);
+                }
             }
         }
         CloseHandle(token);

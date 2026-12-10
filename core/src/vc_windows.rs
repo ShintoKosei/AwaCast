@@ -36,6 +36,7 @@ mod win32 {
     pub const OWNER_SECURITY_INFORMATION: DWORD = 0x0000_0001;
     pub const TOKEN_QUERY: DWORD = 0x0008;
     pub const TOKEN_USER_INFO_CLASS: DWORD = 1;
+    pub const TOKEN_OWNER_INFO_CLASS: DWORD = 4;
 
     #[repr(C)]
     pub struct SECURITY_ATTRIBUTES {
@@ -66,6 +67,11 @@ mod win32 {
     #[repr(C)]
     pub struct TOKEN_USER {
         pub User: SID_AND_ATTRIBUTES,
+    }
+
+    #[repr(C)]
+    pub struct TOKEN_OWNER {
+        pub Owner: *mut c_void,
     }
 
     #[repr(C)]
@@ -269,32 +275,62 @@ fn is_mapping_owned_by_current_user(handle: win32::HANDLE) -> bool {
             return false;
         }
 
+        let mut owned = false;
+
+        // 1. Check TokenOwner (for elevated Administrator tokens, newly created kernel objects
+        //    are owned by BUILTIN\Administrators rather than TokenUser).
         let mut needed: win32::DWORD = 0;
         win32::GetTokenInformation(
             token,
-            win32::TOKEN_USER_INFO_CLASS,
+            win32::TOKEN_OWNER_INFO_CLASS,
             ptr::null_mut(),
             0,
             &mut needed,
         );
-        let owned = if needed as usize >= std::mem::size_of::<win32::TOKEN_USER>() {
+        if needed as usize >= std::mem::size_of::<win32::TOKEN_OWNER>() {
             let mut buf = vec![0u8; needed as usize];
             if win32::GetTokenInformation(
                 token,
-                win32::TOKEN_USER_INFO_CLASS,
+                win32::TOKEN_OWNER_INFO_CLASS,
                 buf.as_mut_ptr().cast(),
                 needed,
                 &mut needed,
             ) != 0
             {
-                let tu = &*(buf.as_ptr() as *const win32::TOKEN_USER);
-                !tu.User.Sid.is_null() && win32::EqualSid(owner_sid, tu.User.Sid) != 0
-            } else {
-                false
+                let to = &*(buf.as_ptr() as *const win32::TOKEN_OWNER);
+                if !to.Owner.is_null() && win32::EqualSid(owner_sid, to.Owner) != 0 {
+                    owned = true;
+                }
             }
-        } else {
-            false
-        };
+        }
+
+        // 2. Also allow matching TokenUser directly (standard user sessions).
+        if !owned {
+            needed = 0;
+            win32::GetTokenInformation(
+                token,
+                win32::TOKEN_USER_INFO_CLASS,
+                ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+            if needed as usize >= std::mem::size_of::<win32::TOKEN_USER>() {
+                let mut buf = vec![0u8; needed as usize];
+                if win32::GetTokenInformation(
+                    token,
+                    win32::TOKEN_USER_INFO_CLASS,
+                    buf.as_mut_ptr().cast(),
+                    needed,
+                    &mut needed,
+                ) != 0
+                {
+                    let tu = &*(buf.as_ptr() as *const win32::TOKEN_USER);
+                    if !tu.User.Sid.is_null() && win32::EqualSid(owner_sid, tu.User.Sid) != 0 {
+                        owned = true;
+                    }
+                }
+            }
+        }
 
         win32::CloseHandle(token);
         win32::LocalFree(sd);
