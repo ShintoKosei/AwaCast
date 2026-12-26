@@ -8,6 +8,7 @@ add_library(awacast-mf-vcam SHARED
     ../dshow-vcam/tiny-nv12-scale.c
     ../dshow-vcam/sleepto.h
     ../dshow-vcam/sleepto.c
+    ../dshow-vcam/vcam_raii.hpp
     awacast_mf_vcam.cpp
     awacast-mf-vcam.def
 )
@@ -19,6 +20,10 @@ set_target_properties(awacast-mf-vcam PROPERTIES
     PREFIX ""
     OUTPUT_NAME "awacast-mf-vcam"
 )
+
+if(MSVC)
+    target_compile_options(awacast-mf-vcam PRIVATE /W4)
+endif()
 
 target_include_directories(awacast-mf-vcam PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../dshow-vcam"
