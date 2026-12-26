@@ -2,7 +2,10 @@
 
 use crate::mjpeg::{self, MjpegEnd};
 use crate::preview_shm;
-use crate::vc::{cam_client_connected, is_cam_active, is_cam_running, push_frame, IncomingFrame};
+use crate::vc::{
+    cam_client_connected, is_cam_active, is_cam_running, push_frame, push_nv12_planes,
+    IncomingFrame,
+};
 use ffmpeg_next as ff;
 use ffmpeg_sys_next as ffi;
 // `Packet::as_mut_ptr` lives in the `Mut` trait; without it there is no way to
@@ -1162,9 +1165,13 @@ impl ShmPreviewWorker {
                     }
 
                     // Fast path: 1:1 NV12 -> RGBA32 parallel converter directly into SHM slot.
+                    // Requires even width and height (odd frames fall through to `sws_scale`
+                    // so rightmost/bottom columns are never left stale) and uses tight
+                    // last-row byte spans safe under FFmpeg `apply_cropping` pointer offsets.
                     if av.format == ffi::AVPixelFormat::AV_PIX_FMT_NV12 as c_int
                         && shm_w == width
                         && shm_h == height
+                        && width.is_multiple_of(2)
                         && height.is_multiple_of(2)
                         && !av.data[0].is_null()
                         && !av.data[1].is_null()
@@ -1173,10 +1180,17 @@ impl ShmPreviewWorker {
                     {
                         let y_stride = av.linesize[0] as usize;
                         let uv_stride = av.linesize[1] as usize;
-                        if let (Some(y_len), Some(uv_len)) = (
-                            y_stride.checked_mul(height as usize),
-                            uv_stride.checked_mul((height as usize) / 2),
-                        ) {
+                        let w = width as usize;
+                        let h = height as usize;
+                        if y_stride >= w
+                            && uv_stride >= w
+                            && let (Some(y_len), Some(uv_len)) = (
+                                y_stride.checked_mul(h - 1).and_then(|v| v.checked_add(w)),
+                                uv_stride
+                                    .checked_mul((h / 2) - 1)
+                                    .and_then(|v| v.checked_add(w)),
+                            )
+                        {
                             let ok = preview_shm::publish_rgba_in_place(shm_w, shm_h, |dst_ptr, dst_stride| {
                                 let Some(dst_len) = dst_stride.checked_mul(shm_h as usize) else {
                                     return false;
@@ -1190,8 +1204,8 @@ impl ShmPreviewWorker {
                                         y_stride,
                                         uv_slice,
                                         uv_stride,
-                                        width as usize,
-                                        height as usize,
+                                        w,
+                                        h,
                                         dst_slice,
                                     )
                                 }
@@ -2036,6 +2050,255 @@ impl Drop for CompanionAudioHandle {
     }
 }
 
+/// Validated read-only view over an FFmpeg `AV_PIX_FMT_NV12` frame's Y and UV planes.
+struct Nv12PlaneView<'a> {
+    y: &'a [u8],
+    y_stride: u32,
+    uv: &'a [u8],
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+}
+
+/// Extracts validated read-only Y/UV plane slices from an FFmpeg `AV_PIX_FMT_NV12`
+/// `Video` frame without invoking `ffmpeg-next`'s panicking `stride()` / `data()` wrappers.
+///
+/// Slice lengths stop at the exact last active pixel/chroma pair of the final row
+/// (`(h - 1) * stride + row_bytes`), preventing OOB over-reads on left/top-cropped
+/// buffers (`apply_cropping`) and safely supporting `linesize > width` padding and
+/// odd or non-16-aligned dimensions.
+fn nv12_planes_from_video_frame(frame: &ff::util::frame::Video) -> Option<Nv12PlaneView<'_>> {
+    let av = unsafe { &*frame.as_ptr() };
+    if av.format != ffi::AVPixelFormat::AV_PIX_FMT_NV12 as c_int {
+        return None;
+    }
+    if !(16..=16384).contains(&av.width) || !(16..=16384).contains(&av.height) {
+        return None;
+    }
+    if av.data[0].is_null()
+        || av.data[1].is_null()
+        || av.linesize[0] <= 0
+        || av.linesize[1] <= 0
+    {
+        return None;
+    }
+    let width = av.width as u32;
+    let height = av.height as u32;
+    let y_stride = u32::try_from(av.linesize[0]).ok()?;
+    let uv_stride = u32::try_from(av.linesize[1]).ok()?;
+    let w = width as usize;
+    let h = height as usize;
+    let even_w = w & !1;
+    let uv_rows = h / 2;
+    let ys = y_stride as usize;
+    let uvs = uv_stride as usize;
+    if uv_rows == 0 || ys < w || uvs < even_w {
+        return None;
+    }
+    let y_len = ys.checked_mul(h - 1)?.checked_add(w)?;
+    let uv_len = uvs.checked_mul(uv_rows - 1)?.checked_add(even_w)?;
+    // Safety: `av.data[0]` and `av.data[1]` are non-null NV12 planes owned by `frame`
+    // with positive strides >= row widths; returned borrows live no longer than `frame`.
+    let (y, uv) = unsafe {
+        (
+            std::slice::from_raw_parts(av.data[0], y_len),
+            std::slice::from_raw_parts(av.data[1], uv_len),
+        )
+    };
+    Some(Nv12PlaneView {
+        y,
+        y_stride,
+        uv,
+        uv_stride,
+        width,
+        height,
+    })
+}
+
+/// Pushes an FFmpeg NV12 frame straight into the virtual camera's recycled frame
+/// pool (`vc::push_nv12_planes`), stripping row padding and aligning odd dimensions
+/// without intermediate `.to_vec()` heap churn.
+fn push_video_frame_nv12_to_vcam(frame: &ff::util::frame::Video) -> bool {
+    if let Some(view) = nv12_planes_from_video_frame(frame) {
+        push_nv12_planes(
+            view.y,
+            view.y_stride,
+            view.uv,
+            view.uv_stride,
+            view.width,
+            view.height,
+        );
+        true
+    } else {
+        false
+    }
+}
+
+/// Safely extracts a native-endian packed `f32` PCM byte slice from an FFmpeg
+/// `Audio` frame without invoking `ffmpeg-next`'s panicking `Audio::data(0)` when
+/// `nb_samples == 0` / `linesize[0] == 0`. Rejects planar formats (`FLTP`, etc.),
+/// channel mismatches, and null/undersized plane buffers.
+fn packed_f32_bytes_from_audio_frame(
+    frame: &ff::util::frame::Audio,
+    expected_channels: usize,
+) -> Option<&[u8]> {
+    if expected_channels == 0
+        || frame.is_planar()
+        || !frame.is_packed()
+        || frame.format() != ff::format::Sample::F32(ff::format::sample::Type::Packed)
+    {
+        return None;
+    }
+    let av = unsafe { &*frame.as_ptr() };
+    if av.nb_samples <= 0 || av.linesize[0] <= 0 {
+        return None;
+    }
+    if usize::from(frame.channels()) != expected_channels {
+        return None;
+    }
+    let ptr = if !av.extended_data.is_null() {
+        unsafe { *av.extended_data }
+    } else {
+        av.data[0]
+    };
+    if ptr.is_null() {
+        return None;
+    }
+    let byte_len = (av.nb_samples as usize)
+        .checked_mul(expected_channels)?
+        .checked_mul(std::mem::size_of::<f32>())?;
+    let avail = av.linesize[0] as usize;
+    if byte_len == 0 || avail < byte_len {
+        return None;
+    }
+    // Safety: `ptr` points to packed `AV_SAMPLE_FMT_FLT` memory owned by `frame`
+    // with `avail >= byte_len` readable bytes; returning `&[u8]` avoids any
+    // unaligned `f32` pointer cast UB even on custom unaligned buffers.
+    Some(unsafe { std::slice::from_raw_parts(ptr, byte_len) })
+}
+
+type AudioSwrSpec = (
+    ff::format::Sample,
+    ff::ChannelLayout,
+    u32,
+    ff::ChannelLayout,
+    u32,
+);
+
+/// Shared zero-copy / resampled `ne_f32` audio delivery state used by both
+/// `run_rtsp` and `run_companion_rtsp_audio`. Bypasses `SwrContext` completely
+/// when decoded frames are already packed `F32` at the output rate & channel layout,
+/// and explicitly routes planar/mismatched formats through `SwrContext` into
+/// `AudioPlayer::push_ne_f32_bytes`.
+struct PackedF32AudioResampler {
+    swr_ctx: Option<ff::software::resampling::Context>,
+    swr_spec: Option<AudioSwrSpec>,
+}
+
+impl PackedF32AudioResampler {
+    fn new() -> Self {
+        Self {
+            swr_ctx: None,
+            swr_spec: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.swr_ctx = None;
+        self.swr_spec = None;
+    }
+
+    #[cfg(test)]
+    fn has_swr(&self) -> bool {
+        self.swr_ctx.is_some()
+    }
+
+    fn extract_or_resample<'a>(
+        &mut self,
+        decoded_audio: &'a ff::util::frame::Audio,
+        resampled_slot: &'a mut ff::util::frame::Audio,
+        out_channels: usize,
+        out_rate: u32,
+        log_prefix: &str,
+    ) -> Option<&'a [u8]> {
+        let in_fmt = decoded_audio.format();
+        let in_rate = decoded_audio.rate();
+        let in_channels = usize::from(decoded_audio.channels());
+        if in_rate == 0 || in_channels == 0 || out_channels == 0 || out_rate == 0 {
+            return None;
+        }
+        let in_layout = if decoded_audio.channel_layout().is_empty() {
+            ff::ChannelLayout::default(decoded_audio.channels() as i32)
+        } else {
+            decoded_audio.channel_layout()
+        };
+        let out_layout = ff::ChannelLayout::default(out_channels as i32);
+
+        // Fast zero-resample path: decoded frame is already packed native-endian
+        // `f32` matching output rate & channel layout (never triggers for planar
+        // formats like `AV_SAMPLE_FMT_FLTP`).
+        if !decoded_audio.is_planar()
+            && decoded_audio.is_packed()
+            && in_fmt == ff::format::Sample::F32(ff::format::sample::Type::Packed)
+            && in_rate == out_rate
+            && in_channels == out_channels
+            && in_layout == out_layout
+        {
+            if self.swr_ctx.is_some() {
+                self.reset();
+            }
+            return packed_f32_bytes_from_audio_frame(decoded_audio, out_channels);
+        }
+
+        let spec = (in_fmt, in_layout, in_rate, out_layout, out_rate);
+        if self.swr_ctx.is_none() || self.swr_spec != Some(spec) {
+            match ff::software::resampling::Context::get(
+                in_fmt,
+                in_layout,
+                in_rate,
+                ff::format::Sample::F32(ff::format::sample::Type::Packed),
+                out_layout,
+                out_rate,
+            ) {
+                Ok(ctx) => {
+                    self.swr_ctx = Some(ctx);
+                    self.swr_spec = Some(spec);
+                }
+                Err(err) => {
+                    eprintln!("{log_prefix}: {err}");
+                    self.reset();
+                    return None;
+                }
+            }
+        }
+
+        let swr = self.swr_ctx.as_mut()?;
+        if swr.run(decoded_audio, resampled_slot).is_err() {
+            return None;
+        }
+        packed_f32_bytes_from_audio_frame(resampled_slot, out_channels)
+    }
+
+    fn deliver_to_player(
+        &mut self,
+        decoded_audio: &ff::util::frame::Audio,
+        player: &mut crate::audio::AudioPlayer,
+        av_delta_ms: Option<f32>,
+        log_prefix: &str,
+    ) {
+        let mut resampled = ff::util::frame::Audio::empty();
+        if let Some(raw_bytes) = self.extract_or_resample(
+            decoded_audio,
+            &mut resampled,
+            player.channels(),
+            player.sample_rate(),
+            log_prefix,
+        ) {
+            player.push_ne_f32_bytes(raw_bytes, av_delta_ms);
+        }
+    }
+}
+
 fn run_companion_rtsp_audio(session_gen: u64, url: String, stop: Arc<AtomicBool>) {
     if ff::init().is_err() {
         return;
@@ -2114,10 +2377,8 @@ fn run_companion_rtsp_audio(session_gen: u64, url: String, stop: Arc<AtomicBool>
 
         let mut packet = ff::Packet::empty();
         let mut audio_player: Option<crate::audio::AudioPlayer> = None;
-        let mut swr_ctx: Option<ff::software::resampling::Context> = None;
-        let mut swr_in_spec: Option<(ff::format::Sample, ff::ChannelLayout, u32)> = None;
+        let mut audio_resampler = PackedF32AudioResampler::new();
         let mut last_audio_open_fail: Option<Instant> = None;
-        let mut pcm_scratch: Vec<f32> = Vec::new();
         let mut audio_pts_tracker = PtsTracker::new(a_tb.numerator(), a_tb.denominator());
 
         while should_continue() {
@@ -2146,8 +2407,7 @@ fn run_companion_rtsp_audio(session_gen: u64, url: String, stop: Arc<AtomicBool>
                 .is_some_and(|p| p.generation() != crate::audio::device_generation())
             {
                 audio_player = None;
-                swr_ctx = None;
-                swr_in_spec = None;
+                audio_resampler.reset();
                 last_audio_open_fail = None;
             }
             if audio_player.is_none() {
@@ -2173,68 +2433,19 @@ fn run_companion_rtsp_audio(session_gen: u64, url: String, stop: Arc<AtomicBool>
                 let mut decoded_audio = ff::util::frame::Audio::empty();
                 while adec.receive_frame(&mut decoded_audio).is_ok() {
                     backoff.reset();
-                    let in_fmt = decoded_audio.format();
-                    let in_rate = decoded_audio.rate();
-                    if in_rate == 0 || decoded_audio.channels() == 0 {
-                        continue;
-                    }
-                    let in_layout = if decoded_audio.channel_layout().is_empty() {
-                        ff::ChannelLayout::default(decoded_audio.channels() as i32)
-                    } else {
-                        decoded_audio.channel_layout()
-                    };
-                    let spec = (in_fmt, in_layout, in_rate);
-
-                    if swr_ctx.is_none() || swr_in_spec != Some(spec) {
-                        let out_layout =
-                            ff::ChannelLayout::default(player.channels() as i32);
-                        match ff::software::resampling::Context::get(
-                            in_fmt,
-                            in_layout,
-                            in_rate,
-                            ff::format::Sample::F32(ff::format::sample::Type::Packed),
-                            out_layout,
-                            player.sample_rate(),
-                        ) {
-                            Ok(ctx) => {
-                                swr_ctx = Some(ctx);
-                                swr_in_spec = Some(spec);
-                            }
-                            Err(err) => {
-                                eprintln!("sender: companion resampler error: {err}");
-                                continue;
-                            }
-                        }
-                    }
-
-                    let mut resampled = ff::util::frame::Audio::empty();
-                    let Some(swr) = swr_ctx.as_mut() else {
-                        continue;
-                    };
-                    if swr.run(&decoded_audio, &mut resampled).is_ok() {
-                        let Some(sample_count) = resampled.samples().checked_mul(player.channels()) else {
-                            continue;
-                        };
-                        let Some(byte_len) = sample_count.checked_mul(std::mem::size_of::<f32>()) else {
-                            continue;
-                        };
-                        let raw = resampled.data(0);
-                        if raw.len() >= byte_len {
-                            pcm_scratch.clear();
-                            pcm_scratch.reserve(sample_count);
-                            for chunk in raw[..byte_len].as_chunks::<4>().0 {
-                                pcm_scratch.push(f32::from_ne_bytes(*chunk));
-                            }
-                            let a_secs = audio_pts_tracker
-                                .observe_packet(
-                                    decoded_audio.pts().or_else(|| packet.pts()),
-                                    packet.dts(),
-                                )
-                                .and_then(|u| audio_pts_tracker.unwrapped_to_seconds(u));
-                            let av_delta_ms = current_av_delta_ms(a_secs);
-                            player.push_samples(&pcm_scratch, av_delta_ms);
-                        }
-                    }
+                    let a_secs = audio_pts_tracker
+                        .observe_packet(
+                            decoded_audio.pts().or_else(|| packet.pts()),
+                            packet.dts(),
+                        )
+                        .and_then(|u| audio_pts_tracker.unwrapped_to_seconds(u));
+                    let av_delta_ms = current_av_delta_ms(a_secs);
+                    audio_resampler.deliver_to_player(
+                        &decoded_audio,
+                        player,
+                        av_delta_ms,
+                        "sender: companion resampler error",
+                    );
                 }
             }
 
@@ -3158,10 +3369,8 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
         // Rebuilt when the user picks another output device: `generation` is
         // bumped by audio.rs whenever that happens.
         let mut audio_player: Option<crate::audio::AudioPlayer> = None;
-        let mut swr_ctx: Option<ff::software::resampling::Context> = None;
-        let mut swr_in_spec: Option<(ff::format::Sample, ff::ChannelLayout, u32)> = None;
+        let mut audio_resampler = PackedF32AudioResampler::new();
         let mut last_audio_open_fail: Option<Instant> = None;
-        let mut pcm_scratch: Vec<f32> = Vec::new();
         // Newest decoded video timestamp plus when it arrived, so an audio
         // packet can be compared against "where video is right now".
         let mut latest_video_pts: Option<(f64, Instant)> = None;
@@ -3199,8 +3408,7 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
                     {
                         // The user picked another output device mid-stream.
                         audio_player = None;
-                        swr_ctx = None;
-                        swr_in_spec = None;
+                        audio_resampler.reset();
                         last_audio_open_fail = None;
                     }
                     if audio_player.is_none() {
@@ -3227,91 +3435,37 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
                     {
                         let mut decoded_audio = ff::util::frame::Audio::empty();
                         while adec.receive_frame(&mut decoded_audio).is_ok() {
-                            let in_fmt = decoded_audio.format();
-                            let in_rate = decoded_audio.rate();
-                            if in_rate == 0 || decoded_audio.channels() == 0 {
-                                continue;
-                            }
-                            let in_layout = if decoded_audio.channel_layout().is_empty() {
-                                ff::ChannelLayout::default(decoded_audio.channels() as i32)
+                            // Where video is at this instant: the last
+                            // video frame's timestamp plus however long
+                            // ago it was decoded.
+                            let audio_sec = if let Some(tracker) = audio_pts_tracker.as_mut() {
+                                tracker
+                                    .observe_packet(
+                                        decoded_audio.pts().or_else(|| packet.pts()),
+                                        packet.dts(),
+                                    )
+                                    .and_then(|u| tracker.unwrapped_to_seconds(u))
                             } else {
-                                decoded_audio.channel_layout()
+                                pts_to_seconds(
+                                    decoded_audio.pts().or_else(|| packet.pts()),
+                                    a_tb,
+                                )
                             };
-                            let spec = (in_fmt, in_layout, in_rate);
-
-                            if swr_ctx.is_none() || swr_in_spec != Some(spec) {
-                                let out_layout =
-                                    ff::ChannelLayout::default(player.channels() as i32);
-                                match ff::software::resampling::Context::get(
-                                    in_fmt,
-                                    in_layout,
-                                    in_rate,
-                                    ff::format::Sample::F32(
-                                        ff::format::sample::Type::Packed,
-                                    ),
-                                    out_layout,
-                                    player.sample_rate(),
-                                ) {
-                                    Ok(ctx) => {
-                                        swr_ctx = Some(ctx);
-                                        swr_in_spec = Some(spec);
-                                    }
-                                    Err(err) => {
-                                        eprintln!(
-                                            "sender: failed to build resampler: {err}"
-                                        );
-                                        continue;
-                                    }
-                                }
-                            }
-
-                            let mut resampled = ff::util::frame::Audio::empty();
-                            let Some(swr) = swr_ctx.as_mut() else {
-                                continue;
-                            };
-                            if swr.run(&decoded_audio, &mut resampled).is_ok() {
-                                let Some(sample_count) =
-                                    resampled.samples().checked_mul(player.channels())
-                                else {
-                                    continue;
-                                };
-                                let Some(byte_len) =
-                                    sample_count.checked_mul(std::mem::size_of::<f32>())
-                                else {
-                                    continue;
-                                };
-                                let raw = resampled.data(0);
-                                if raw.len() >= byte_len {
-                                    pcm_scratch.clear();
-                                    pcm_scratch.reserve(sample_count);
-                                    for chunk in raw[..byte_len].as_chunks::<4>().0 {
-                                        pcm_scratch.push(f32::from_ne_bytes(*chunk));
-                                    }
-                                    // Where video is at this instant: the last
-                                    // video frame's timestamp plus however long
-                                    // ago it was decoded.
-                                    let audio_sec = if let Some(tracker) =
-                                        audio_pts_tracker.as_mut()
-                                    {
-                                        tracker
-                                            .observe_packet(
-                                                decoded_audio.pts().or_else(|| packet.pts()),
-                                                packet.dts(),
-                                            )
-                                            .and_then(|u| tracker.unwrapped_to_seconds(u))
-                                    } else {
-                                        pts_to_seconds(
-                                            decoded_audio.pts().or_else(|| packet.pts()),
-                                            a_tb,
-                                        )
-                                    };
-                                    let av_delta_ms =
-                                        compute_av_delta_ms(audio_sec, latest_video_pts);
-                                    player.push_samples(&pcm_scratch, av_delta_ms);
-                                }
-                            }
+                            let av_delta_ms = compute_av_delta_ms(audio_sec, latest_video_pts);
+                            audio_resampler.deliver_to_player(
+                                &decoded_audio,
+                                player,
+                                av_delta_ms,
+                                "sender: failed to build resampler",
+                            );
                         }
                     }
+                } else if audio_player.is_some() {
+                    // Release WASAPI stream and reset resampler immediately when audio
+                    // is toggled off mid-stream so stale buffered samples cannot linger.
+                    audio_player = None;
+                    audio_resampler.reset();
+                    last_audio_open_fail = None;
                 }
                 unref_packet(&mut packet);
                 continue;
@@ -3410,74 +3564,33 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
 
                 if need_cam {
                     if source_frame.format() == ff::format::Pixel::NV12 {
-                        // Zero-copy NV12 path: skip swscale BGR24 conversion completely!
-                        let y_stride_usize = source_frame.stride(0);
-                        let uv_stride_usize = source_frame.stride(1);
-                        if let (Ok(y_stride), Ok(uv_stride), Some(y_bytes), Some(uv_bytes)) = (
-                            u32::try_from(y_stride_usize),
-                            u32::try_from(uv_stride_usize),
-                            y_stride_usize.checked_mul(height as usize),
-                            uv_stride_usize.checked_mul((height as usize) / 2),
-                        ) {
-                            let y_plane = source_frame.data(0);
-                            let uv_plane = source_frame.data(1);
-                            if y_stride > 0
-                                && uv_stride > 0
-                                && y_plane.len() >= y_bytes
-                                && uv_plane.len() >= uv_bytes
-                            {
-                                push_frame(IncomingFrame::Nv12 {
-                                    y: y_plane[..y_bytes].to_vec(),
-                                    uv: uv_plane[..uv_bytes].to_vec(),
-                                    y_stride,
-                                    uv_stride,
-                                    width,
-                                    height,
-                                });
-                            }
-                        }
+                        // Zero-copy NV12 plane handoff into recycled virtual-camera pool
+                        // (strips FFmpeg `linesize > width` padding and aligns odd sizes).
+                        let _ = push_video_frame_nv12_to_vcam(source_frame);
                     } else {
-                        match SwsSlot::ensure(
-                            &mut sws_full,
-                            source_frame.format(),
-                            width,
-                            height,
-                            ff::format::Pixel::NV12,
-                            width,
-                            height,
-                        ) {
-                            Ok(sws) => {
-                                if sws.run(source_frame, &mut bgr_frame).is_ok() {
-                                    let y_stride_usize = bgr_frame.stride(0);
-                                    let uv_stride_usize = bgr_frame.stride(1);
-                                    if let (Ok(y_stride), Ok(uv_stride), Some(y_bytes), Some(uv_bytes)) = (
-                                        u32::try_from(y_stride_usize),
-                                        u32::try_from(uv_stride_usize),
-                                        y_stride_usize.checked_mul(height as usize),
-                                        uv_stride_usize.checked_mul((height as usize) / 2),
-                                    ) {
-                                        let y_plane = bgr_frame.data(0);
-                                        let uv_plane = bgr_frame.data(1);
-                                        if y_stride > 0
-                                            && uv_stride > 0
-                                            && y_plane.len() >= y_bytes
-                                            && uv_plane.len() >= uv_bytes
-                                        {
-                                            push_frame(IncomingFrame::Nv12 {
-                                                y: y_plane[..y_bytes].to_vec(),
-                                                uv: uv_plane[..uv_bytes].to_vec(),
-                                                y_stride,
-                                                uv_stride,
-                                                width,
-                                                height,
-                                            });
-                                        }
+                        let dst_w = (width / 4) * 4;
+                        let dst_h = (height / 4) * 4;
+                        if dst_w >= 16 && dst_h >= 16 {
+                            match SwsSlot::ensure(
+                                &mut sws_full,
+                                source_frame.format(),
+                                width,
+                                height,
+                                ff::format::Pixel::NV12,
+                                dst_w,
+                                dst_h,
+                            ) {
+                                Ok(sws) => {
+                                    if sws.run(source_frame, &mut bgr_frame).is_ok() {
+                                        let _ = push_video_frame_nv12_to_vcam(&bgr_frame);
+                                    } else {
+                                        sws_full = None;
                                     }
-                                } else {
-                                    sws_full = None;
+                                }
+                                Err(err) => {
+                                    println!("sender: failed to build nv12 sws context: {err}")
                                 }
                             }
-                            Err(err) => println!("sender: failed to build nv12 sws context: {err}"),
                         }
                     }
                 }
@@ -4299,5 +4412,381 @@ mod tests {
             let _ = derive_rtsp_companion_url(&raw);
             let _ = inject_rtsp_credentials(&raw, Some("user"), Some("pass"));
         }
+    }
+
+    /// Allocates a real FFmpeg `AV_PIX_FMT_NV12` frame with explicit padded strides
+    /// (`linesize > width`, filled with `0x00` neon-green poison outside active pixels).
+    fn make_padded_nv12_avframe(
+        width: u32,
+        height: u32,
+        y_pad: usize,
+        uv_pad: usize,
+        y_seed: u8,
+    ) -> ff::util::frame::Video {
+        let _ = ff::init();
+        let w = width as usize;
+        let h = height as usize;
+        let uv_h = h.div_ceil(2);
+        let y_stride = w + y_pad;
+        let uv_stride = ((w + 1) & !1) + uv_pad;
+        let y_total = y_stride * h;
+        let uv_total = uv_stride * uv_h;
+
+        let mut frame = ff::util::frame::Video::empty();
+        unsafe {
+            let av = frame.as_mut_ptr();
+            (*av).format = ffi::AVPixelFormat::AV_PIX_FMT_NV12 as c_int;
+            (*av).width = width as c_int;
+            (*av).height = height as c_int;
+            (*av).linesize[0] = y_stride as c_int;
+            (*av).linesize[1] = uv_stride as c_int;
+            let buf0 = ffi::av_buffer_allocz(y_total);
+            let buf1 = ffi::av_buffer_allocz(uv_total);
+            assert!(!buf0.is_null() && !buf1.is_null(), "av_buffer_allocz failed");
+            (*av).buf[0] = buf0;
+            (*av).buf[1] = buf1;
+            (*av).data[0] = (*buf0).data;
+            (*av).data[1] = (*buf1).data;
+
+            // Entire backing buffer is zero-initialized (0x00 = green poison in YUV).
+            // Write deterministic non-zero active luma/chroma strictly inside active dims.
+            let y_slice = std::slice::from_raw_parts_mut((*av).data[0], y_total);
+            let uv_slice = std::slice::from_raw_parts_mut((*av).data[1], uv_total);
+            for row in 0..h {
+                for col in 0..w {
+                    y_slice[row * y_stride + col] =
+                        y_seed.wrapping_add(((row * 3 + col) % 180) as u8).max(20);
+                }
+            }
+            let active_uv_pairs = w / 2;
+            for row in 0..(h / 2) {
+                for pair in 0..active_uv_pairs {
+                    let off = row * uv_stride + pair * 2;
+                    uv_slice[off] = 80 + (pair % 60) as u8;
+                    uv_slice[off + 1] = 140 + (row % 60) as u8;
+                }
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn nv12_avframe_padded_stride_and_odd_dims_deliver_clean_shm_and_coexist_with_preview() {
+        let _vcam_lock = lock_unpoisoned(&crate::vc::VCAM_TEST_SERIAL_LOCK);
+        let queue_name = crate::vc::test_unique_queue_name();
+        let _worker = crate::vc::IsolatedVcamWorkerGuard::start(queue_name.clone(), 64, 36);
+
+        // Cover: 16-aligned with large row padding (128x72, stride +64),
+        // non-16/non-4 standard 480p (854x480 -> 852x480), and odd width+height (65x37 -> 64x36).
+        let cases: &[(u32, u32, usize, usize, u8)] = &[
+            (128, 72, 64, 64, 40),
+            (854, 480, 42, 42, 55),
+            (65, 37, 63, 62, 70),
+        ];
+
+        for &(w, h, y_pad, uv_pad, seed) in cases {
+            let aw = (w / 4) * 4;
+            let ah = (h / 4) * 4;
+            let expected_y0 = seed.max(20);
+            let frame = make_padded_nv12_avframe(w, h, y_pad, uv_pad, seed);
+
+            // Simulate simultaneous Virtual Camera NV12 handoff + Desktop Preview Texture borrow.
+            assert!(
+                push_video_frame_nv12_to_vcam(&frame),
+                "NV12 handoff should succeed for {w}x{h}"
+            );
+            let preview_clone = ClonedAvFrame::clone_from(&frame)
+                .expect("zero-copy av_frame_clone for preview must succeed alongside vcam push");
+            if w.is_multiple_of(2) && h.is_multiple_of(2) {
+                let view = nv12_planes_from_video_frame(&frame).expect("valid NV12 planes");
+                assert_eq!((view.width, view.height), (w, h));
+                let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+                assert!(preview_shm::convert_nv12_to_rgba_parallel(
+                    view.y,
+                    view.y_stride as usize,
+                    view.uv,
+                    view.uv_stride as usize,
+                    w as usize,
+                    h as usize,
+                    &mut rgba,
+                ));
+            }
+            drop(preview_clone);
+
+            // Wait for isolated vcam worker to publish this frame to the read-only SHM slot.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let snapshot = loop {
+                if let Some(snap) = crate::vc::test_read_shm_nv12_snapshot(&queue_name)
+                    && snap.read_idx >= 1
+                    && snap.cx == aw
+                    && snap.cy == ah
+                    && snap.y.first().copied() == Some(expected_y0)
+                {
+                    break snap;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for isolated SHM NV12 frame {w}x{h} -> {aw}x{ah}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            };
+
+            let (cx, cy, shm_y, shm_uv) = (snapshot.cx, snapshot.cy, snapshot.y, snapshot.uv);
+            let aw_u = aw as usize;
+            let ah_u = ah as usize;
+            assert_eq!((cx, cy), (aw, ah));
+            assert_eq!(shm_y.len(), aw_u * ah_u);
+            assert_eq!(shm_uv.len(), aw_u * (ah_u / 2));
+            assert!(
+                !shm_y.contains(&0x00),
+                "SHM Y plane leaked 0x00 green-poison padding for {w}x{h}"
+            );
+            assert!(
+                !shm_uv.contains(&0x00),
+                "SHM UV plane leaked 0x00 green-poison padding for {w}x{h}"
+            );
+            for row in 0..ah_u {
+                for col in 0..aw_u {
+                    let expect = seed.wrapping_add(((row * 3 + col) % 180) as u8).max(20);
+                    assert_eq!(shm_y[row * aw_u + col], expect, "SHM Y mismatch at ({col},{row})");
+                }
+            }
+            for row in 0..(ah_u / 2) {
+                for pair in 0..(aw_u / 2) {
+                    let off = row * aw_u + pair * 2;
+                    assert_eq!(shm_uv[off], 80 + (pair % 60) as u8);
+                    assert_eq!(shm_uv[off + 1], 140 + (row % 60) as u8);
+                }
+            }
+        }
+
+        // Non-NV12 software-decode fallback (odd YUV420P 65x37 -> aligned NV12 64x36 -> vcam).
+        let mut yuv = ff::util::frame::Video::new(ff::format::Pixel::YUV420P, 65, 37);
+        yuv.data_mut(0).fill(180);
+        yuv.data_mut(1).fill(110);
+        yuv.data_mut(2).fill(145);
+        assert!(
+            !push_video_frame_nv12_to_vcam(&yuv),
+            "non-NV12 frame must not take direct NV12 fast path"
+        );
+        let mut sws_slot: Option<SwsSlot> = None;
+        let sws = SwsSlot::ensure(
+            &mut sws_slot,
+            ff::format::Pixel::YUV420P,
+            65,
+            37,
+            ff::format::Pixel::NV12,
+            64,
+            36,
+        )
+        .expect("build YUV420P -> aligned NV12 sws context");
+        let mut converted = ff::util::frame::Video::empty();
+        sws.run(&yuv, &mut converted)
+            .expect("convert odd YUV420P into 4-aligned NV12");
+        assert!(push_video_frame_nv12_to_vcam(&converted));
+
+        // Empty/uninitialized frame must be safely rejected without panicking.
+        let empty = ff::util::frame::Video::empty();
+        assert!(!push_video_frame_nv12_to_vcam(&empty));
+    }
+
+    #[test]
+    fn audio_resampler_direct_packed_f32_planar_fltp_and_format_switch_zero_copy() {
+        let _ = ff::init();
+        let mut resampler = PackedF32AudioResampler::new();
+        let mut scratch = Vec::new();
+
+        // 1. Packed F32 (48 kHz stereo) matches output -> zero-resample direct bypass + zero-copy align_to.
+        let mut packed = ff::util::frame::Audio::new(
+            ff::format::Sample::F32(ff::format::sample::Type::Packed),
+            64,
+            ff::ChannelLayout::STEREO,
+        );
+        packed.set_rate(48_000);
+        let expected_packed: Vec<f32> = (0..128)
+            .map(|i| if i % 2 == 0 { 0.375 } else { -0.625 })
+            .collect();
+        {
+            let dst = packed.data_mut(0);
+            for (i, &v) in expected_packed.iter().enumerate() {
+                dst[i * 4..(i + 1) * 4].copy_from_slice(&v.to_ne_bytes());
+            }
+        }
+        let mut out_slot = ff::util::frame::Audio::empty();
+        let bytes = resampler
+            .extract_or_resample(&packed, &mut out_slot, 2, 48_000, "test")
+            .expect("direct packed F32 must succeed");
+        assert!(
+            !resampler.has_swr(),
+            "matching packed F32 must bypass SwrContext completely"
+        );
+        let mut decoded = Vec::new();
+        let mut used_zero_copy = false;
+        assert!(crate::audio::decode_or_borrow_ne_f32_samples(
+            bytes,
+            2,
+            &mut scratch,
+            |samples, zc| {
+                used_zero_copy = zc;
+                decoded.extend_from_slice(samples);
+            },
+        ));
+        assert!(used_zero_copy, "FFmpeg packed F32 frame must be 4-byte aligned");
+        assert_eq!(scratch.capacity(), 0);
+        assert_eq!(decoded, expected_packed);
+
+        // 2. Planar F32 (FLTP, 48 kHz stereo) must NOT bypass into raw packed cast;
+        //    must convert via SwrContext into accurately interleaved [L, R, L, R...].
+        let mut planar = ff::util::frame::Audio::new(
+            ff::format::Sample::F32(ff::format::sample::Type::Planar),
+            64,
+            ff::ChannelLayout::STEREO,
+        );
+        planar.set_rate(48_000);
+        for s in planar.plane_mut::<f32>(0) {
+            *s = 0.5;
+        }
+        for s in planar.plane_mut::<f32>(1) {
+            *s = -0.25;
+        }
+        assert!(
+            packed_f32_bytes_from_audio_frame(&planar, 2).is_none(),
+            "planar FLTP frame must be rejected by raw packed extractor"
+        );
+        let mut out_planar = ff::util::frame::Audio::empty();
+        let bytes_planar = resampler
+            .extract_or_resample(&planar, &mut out_planar, 2, 48_000, "test")
+            .expect("planar FLTP must convert through SwrContext");
+        assert!(resampler.has_swr());
+        let mut planar_samples = Vec::new();
+        assert!(crate::audio::decode_or_borrow_ne_f32_samples(
+            bytes_planar,
+            2,
+            &mut scratch,
+            |samples, zc| {
+                assert!(zc, "SwrContext output must be 4-byte aligned");
+                planar_samples.extend_from_slice(samples);
+            },
+        ));
+        assert_eq!(planar_samples.len(), 128);
+        for pair in planar_samples.as_chunks::<2>().0 {
+            assert!((pair[0] - 0.5).abs() < 1e-4, "left channel mismatch: {}", pair[0]);
+            assert!((pair[1] + 0.25).abs() < 1e-4, "right channel mismatch: {}", pair[1]);
+        }
+
+        // 3. Mid-stream sample-rate & channel switch (44.1 kHz mono S16 -> 48 kHz stereo F32),
+        //    followed by switching back to direct packed F32 (must drop stale SwrContext).
+        let mut mono_s16 = ff::util::frame::Audio::new(
+            ff::format::Sample::I16(ff::format::sample::Type::Packed),
+            256,
+            ff::ChannelLayout::MONO,
+        );
+        mono_s16.set_rate(44_100);
+        for s in mono_s16.plane_mut::<i16>(0) {
+            *s = 16_384; // ~+0.5
+        }
+        let mut out_mono = ff::util::frame::Audio::empty();
+        if let Some(bytes_mono) =
+            resampler.extract_or_resample(&mono_s16, &mut out_mono, 2, 48_000, "test")
+        {
+            assert_eq!(bytes_mono.len() % 8, 0, "stereo ne_f32 output must be frame-aligned");
+        }
+        assert!(resampler.has_swr());
+
+        // Switching back to matching packed F32 clears SwrContext cleanly.
+        let mut out_direct2 = ff::util::frame::Audio::empty();
+        assert!(resampler
+            .extract_or_resample(&packed, &mut out_direct2, 2, 48_000, "test")
+            .is_some());
+        assert!(!resampler.has_swr());
+
+        // 4. Empty audio frame (nb_samples == 0, linesize[0] == 0) must never panic.
+        let empty_audio = ff::util::frame::Audio::empty();
+        assert!(packed_f32_bytes_from_audio_frame(&empty_audio, 2).is_none());
+        let mut out_empty = ff::util::frame::Audio::empty();
+        assert!(resampler
+            .extract_or_resample(&empty_audio, &mut out_empty, 2, 48_000, "test")
+            .is_none());
+    }
+
+    #[test]
+    fn concurrent_rapid_start_stop_with_hotpath_frame_and_audio_pushes() {
+        use std::net::TcpListener;
+
+        let _sender_lock = lock_unpoisoned(&TEST_SENDER_LOCK);
+        let _vcam_lock = lock_unpoisoned(&crate::vc::VCAM_TEST_SERIAL_LOCK);
+        stop_sender_and_wait(Duration::from_millis(500));
+
+        let queue_name = crate::vc::test_unique_queue_name();
+        let _worker = crate::vc::IsolatedVcamWorkerGuard::start(queue_name, 64, 36);
+
+        let closed_port = {
+            let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let rtsp_url = format!("rtsp://127.0.0.1:{closed_port}/live");
+        let (tx, _rx) = watch::channel(Arc::new(Vec::<u8>::new()));
+        let opts = StreamStartOptions {
+            is_push_receiver: true,
+            ..Default::default()
+        };
+
+        let stop_stress = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_stress);
+        let pusher = thread::spawn(move || {
+            let nv12 = make_padded_nv12_avframe(65, 37, 31, 30, 60);
+            let mut audio_words = [0u32; 10];
+            let audio_buf: &mut [u8] = unsafe {
+                std::slice::from_raw_parts_mut(
+                    audio_words.as_mut_ptr() as *mut u8,
+                    audio_words.len() * 4,
+                )
+            };
+            for (i, v) in [0.25f32, -0.5, 0.75, -0.125].iter().enumerate() {
+                audio_buf[1 + i * 4..1 + (i + 1) * 4].copy_from_slice(&v.to_ne_bytes());
+            }
+            let mut scratch = Vec::new();
+            let mut i = 0u32;
+            while !stop_clone.load(Ordering::Acquire) {
+                assert!(push_video_frame_nv12_to_vcam(&nv12));
+                assert!(crate::audio::decode_or_borrow_ne_f32_samples(
+                    &audio_buf[1..20],
+                    2,
+                    &mut scratch,
+                    |samples, zero_copy| {
+                        assert!(!zero_copy);
+                        assert_eq!(samples.len(), 4);
+                    },
+                ));
+                if i.is_multiple_of(8) {
+                    crate::audio::set_audio_enabled(i.is_multiple_of(16));
+                }
+                i = i.wrapping_add(1);
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        for cycle in 0..6 {
+            assert!(
+                start_sender_with_options(
+                    StreamSource::Rtsp,
+                    rtsp_url.clone(),
+                    opts.clone(),
+                    tx.clone(),
+                ),
+                "start failed on stress cycle {cycle}"
+            );
+            thread::sleep(Duration::from_millis(20));
+            stop_sender();
+            stop_sender();
+            stop_sender_and_wait(Duration::from_secs(2));
+            assert!(!sender_is_running(), "sender still running after cycle {cycle}");
+            assert!(!sender_is_stopping(), "sender still stopping after cycle {cycle}");
+            assert_eq!(sender_state_str(), "idle");
+        }
+
+        stop_stress.store(true, Ordering::Release);
+        pusher.join().expect("hotpath stress thread must exit cleanly");
+        crate::audio::set_audio_enabled(false);
     }
 }

@@ -794,8 +794,9 @@ pub fn recycle_buffer(buf: Vec<u8>) {
 }
 
 /// Pooled zero-allocation steady-state helper for pushing NV12 planes into the
-/// virtual camera worker. Tightly packs padded FFmpeg strides into recycled
-/// buffers and hands them off without per-frame heap churn.
+/// virtual camera worker. Tightly packs padded FFmpeg strides (`linesize > width`)
+/// and crops odd or non-4-aligned dimensions cleanly onto 4-pixel (even chroma
+/// pair) boundaries so recycled buffers match `VideoQueueWriter`'s SHM layout 1:1.
 pub fn push_nv12_planes(
     y: &[u8],
     y_stride: u32,
@@ -804,51 +805,66 @@ pub fn push_nv12_planes(
     width: u32,
     height: u32,
 ) {
+    if !(4..=16384).contains(&width) || !(4..=16384).contains(&height) {
+        return;
+    }
     let w = width as usize;
     let h = height as usize;
+    let even_w = w & !1;
+    let src_uv_h = h / 2;
     let ys = y_stride as usize;
     let uvs = uv_stride as usize;
-    let uv_h = h / 2;
-    if w < 4 || h < 4 || ys < w || uvs < w {
+    if src_uv_h == 0 || ys < w || uvs < even_w {
         return;
     }
     let Some(min_y) = ys.checked_mul(h - 1).and_then(|v| v.checked_add(w)) else {
         return;
     };
-    let Some(min_uv) = uvs.checked_mul(uv_h - 1).and_then(|v| v.checked_add(w)) else {
+    let Some(min_uv) = uvs
+        .checked_mul(src_uv_h - 1)
+        .and_then(|v| v.checked_add(even_w))
+    else {
         return;
     };
     if y.len() < min_y || uv.len() < min_uv {
         return;
     }
 
-    let mut y_buf = take_pooled_buffer(w * h);
-    if ys == w {
-        y_buf.extend_from_slice(&y[..w * h]);
+    // Align destination window to multiples of 4 (always even) so UV `(U, V)`
+    // chroma pairs are never split on odd widths, right/bottom padding bytes
+    // never bleed as green edges, and downstream `write_nv12` hits its single
+    // contiguous `copy_from_slice` path.
+    let aw = align4(width) as usize;
+    let ah = align4(height) as usize;
+    let uv_h = ah / 2;
+
+    let mut y_buf = take_pooled_buffer(aw * ah);
+    if ys == aw {
+        y_buf.extend_from_slice(&y[..aw * ah]);
     } else {
-        for row in 0..h {
+        for row in 0..ah {
             let off = row * ys;
-            y_buf.extend_from_slice(&y[off..off + w]);
+            y_buf.extend_from_slice(&y[off..off + aw]);
         }
     }
 
-    let mut uv_buf = take_pooled_buffer(w * uv_h);
-    if uvs == w {
-        uv_buf.extend_from_slice(&uv[..w * uv_h]);
+    let mut uv_buf = take_pooled_buffer(aw * uv_h);
+    if uvs == aw {
+        uv_buf.extend_from_slice(&uv[..aw * uv_h]);
     } else {
         for row in 0..uv_h {
             let off = row * uvs;
-            uv_buf.extend_from_slice(&uv[off..off + w]);
+            uv_buf.extend_from_slice(&uv[off..off + aw]);
         }
     }
 
     push_frame(IncomingFrame::Nv12 {
         y: y_buf,
         uv: uv_buf,
-        y_stride: width,
-        uv_stride: width,
-        width,
-        height,
+        y_stride: aw as u32,
+        uv_stride: aw as u32,
+        width: aw as u32,
+        height: ah as u32,
     });
 }
 
@@ -1546,14 +1562,141 @@ fn run_vcam_worker_with_queue(queue_name: &str, init_w: u32, init_h: u32, interv
 }
 
 #[cfg(test)]
+pub(crate) static VCAM_TEST_SERIAL_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_unique_queue_name() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("AwaCastVideoQueueTest_{}_{}", std::process::id(), seq)
+}
+
+#[cfg(test)]
+pub(crate) struct IsolatedVcamWorkerGuard {
+    handle: Option<JoinHandle<()>>,
+}
+
+#[cfg(test)]
+impl IsolatedVcamWorkerGuard {
+    /// Starts the virtual-camera worker against an isolated PID-unique SHM queue
+    /// (never touching production `AwaCastVideoQueue` or Win11 MF registration).
+    /// Callers must hold `VCAM_TEST_SERIAL_LOCK`.
+    pub(crate) fn start(queue_name: String, init_w: u32, init_h: u32) -> Self {
+        *lock_unpoison(&LATEST_FRAME) = None;
+        FRAME_BUFFER_POOL.clear();
+        CAM_ACTIVE.store(true, Ordering::Release);
+        CAM_WANTED.store(true, Ordering::Release);
+        CAM_RUNNING.store(true, Ordering::Release);
+        let aw = align4(init_w);
+        let ah = align4(init_h);
+        let handle = thread::Builder::new()
+            .name("awacast-vcam-test".into())
+            .spawn(move || run_vcam_worker_with_queue(&queue_name, aw, ah, 166_667))
+            .expect("spawn isolated test vcam worker");
+        Self {
+            handle: Some(handle),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for IsolatedVcamWorkerGuard {
+    fn drop(&mut self) {
+        CAM_WANTED.store(false, Ordering::Release);
+        CAM_RUNNING.store(false, Ordering::Release);
+        CAM_ACTIVE.store(false, Ordering::Release);
+        FRAME_READY_CV.notify_all();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        *lock_unpoison(&LATEST_FRAME) = None;
+        FRAME_BUFFER_POOL.clear();
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestShmNv12Snapshot {
+    pub(crate) read_idx: u32,
+    pub(crate) cx: u32,
+    pub(crate) cy: u32,
+    pub(crate) y: Vec<u8>,
+    pub(crate) uv: Vec<u8>,
+}
+
+/// Read-only SHM consumer helper for integration tests. Opens `queue_name` with
+/// `FILE_MAP_READ` (matching DirectShow/MF consumers) and returns the active
+/// NV12 slot snapshot when the queue is `READY`.
+#[cfg(test)]
+pub(crate) fn test_read_shm_nv12_snapshot(queue_name: &str) -> Option<TestShmNv12Snapshot> {
+    let wname = wide_null(queue_name);
+    unsafe {
+        let handle = win32::OpenFileMappingW(win32::FILE_MAP_READ, 0, wname.as_ptr());
+        if handle.is_null() {
+            return None;
+        }
+        let base = win32::MapViewOfFile(handle, win32::FILE_MAP_READ, 0, 0, 0) as *const u8;
+        if base.is_null() {
+            win32::CloseHandle(handle);
+            return None;
+        }
+        let mut mbi = std::mem::zeroed::<win32::MEMORY_BASIC_INFORMATION>();
+        let qok = win32::VirtualQuery(
+            base.cast(),
+            &mut mbi,
+            std::mem::size_of::<win32::MEMORY_BASIC_INFORMATION>(),
+        ) != 0;
+        let result = if qok && mbi.RegionSize >= std::mem::size_of::<QueueHeader>() {
+            let hdr = &*(base as *const QueueHeader);
+            if hdr.state.load(Ordering::Acquire) == SHARED_QUEUE_STATE_READY {
+                let read_idx = hdr.read_idx.load(Ordering::Acquire);
+                let cx = ptr::read_volatile(&hdr.cx);
+                let cy = ptr::read_volatile(&hdr.cy);
+                let slot = (read_idx as usize) % 3;
+                let off = ptr::read_volatile(&hdr.offsets[slot]) as usize;
+                let y_len = (cx as usize).checked_mul(cy as usize);
+                let uv_len = (cx as usize).checked_mul((cy as usize) / 2);
+                if let (Some(y_len), Some(uv_len)) = (y_len, uv_len)
+                    && cx >= 4
+                    && cy >= 4
+                    && let Some(end) = off
+                        .checked_add(FRAME_HEADER_SIZE)
+                        .and_then(|v| v.checked_add(y_len))
+                        .and_then(|v| v.checked_add(uv_len))
+                    && end <= mbi.RegionSize
+                {
+                    let y_ptr = base.add(off + FRAME_HEADER_SIZE);
+                    let uv_ptr = y_ptr.add(y_len);
+                    let y = std::slice::from_raw_parts(y_ptr, y_len).to_vec();
+                    let uv = std::slice::from_raw_parts(uv_ptr, uv_len).to_vec();
+                    Some(TestShmNv12Snapshot {
+                        read_idx,
+                        cx,
+                        cy,
+                        y,
+                        uv,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        win32::UnmapViewOfFile(base.cast());
+        win32::CloseHandle(handle);
+        result
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::mem::{offset_of, size_of};
 
     fn unique_test_queue_name() -> String {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        format!("AwaCastVideoQueueTest_{}_{}", std::process::id(), seq)
+        test_unique_queue_name()
     }
 
     #[test]
@@ -1608,8 +1751,6 @@ mod tests {
             win32::CloseHandle(reader_handle);
         }
     }
-
-    static LATEST_FRAME_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// Reference pre-optimization RGB/BGR -> NV12 converter for equivalence & benchmark.
     fn legacy_rgb_or_bgr_to_nv12(
@@ -1696,7 +1837,7 @@ mod tests {
 
     #[test]
     fn push_nv12_planes_packs_padded_stride_and_recycles_overwritten_frame() {
-        let _serial = lock_unpoison(&LATEST_FRAME_TEST_LOCK);
+        let _serial = lock_unpoison(&VCAM_TEST_SERIAL_LOCK);
         *lock_unpoison(&LATEST_FRAME) = None;
         FRAME_BUFFER_POOL.clear();
 
@@ -1746,6 +1887,96 @@ mod tests {
     }
 
     #[test]
+    fn push_nv12_planes_crops_odd_and_non16_dims_without_padding_bleed() {
+        let _serial = lock_unpoison(&VCAM_TEST_SERIAL_LOCK);
+        *lock_unpoison(&LATEST_FRAME) = None;
+        FRAME_BUFFER_POOL.clear();
+
+        // Test both odd dimensions (65x37 -> 64x36) and standard non-16/non-4
+        // 480p (854x480 -> 852x480) with heavy 0x00 green-poison row padding.
+        for &(w, h, y_pad, uv_pad) in &[(65usize, 37usize, 31usize, 30usize), (854, 480, 42, 42)] {
+            let aw = align4(w as u32) as usize;
+            let ah = align4(h as u32) as usize;
+            let y_stride = w + y_pad;
+            let uv_stride = (w & !1) + uv_pad;
+            let src_uv_h = h / 2;
+
+            // Fill entire buffers with 0x00 (neon green in YUV) to detect any padding bleed.
+            let mut y_src = vec![0x00u8; y_stride * h];
+            let mut uv_src = vec![0x00u8; uv_stride * src_uv_h];
+            for row in 0..h {
+                for col in 0..w {
+                    y_src[row * y_stride + col] = 32 + ((row + col) % 200) as u8;
+                }
+            }
+            for row in 0..src_uv_h {
+                for pair in 0..((w & !1) / 2) {
+                    let off = row * uv_stride + pair * 2;
+                    uv_src[off] = 90 + (pair % 40) as u8;
+                    uv_src[off + 1] = 150 + (row % 40) as u8;
+                }
+            }
+
+            push_nv12_planes(
+                &y_src,
+                y_stride as u32,
+                &uv_src,
+                uv_stride as u32,
+                w as u32,
+                h as u32,
+            );
+
+            let latest = lock_unpoison(&LATEST_FRAME)
+                .take()
+                .expect("odd/non-16 NV12 frame must be accepted and aligned");
+            match latest.frame {
+                IncomingFrame::Nv12 {
+                    y,
+                    uv,
+                    y_stride: ys,
+                    uv_stride: uvs,
+                    width,
+                    height,
+                } => {
+                    assert_eq!((width as usize, height as usize), (aw, ah));
+                    assert_eq!((ys as usize, uvs as usize), (aw, aw));
+                    assert_eq!(y.len(), aw * ah);
+                    assert_eq!(uv.len(), aw * (ah / 2));
+                    assert!(!y.contains(&0x00), "Y plane leaked padding bytes for {w}x{h}");
+                    assert!(!uv.contains(&0x00), "UV plane leaked padding bytes for {w}x{h}");
+                    for row in 0..ah {
+                        for col in 0..aw {
+                            assert_eq!(
+                                y[row * aw + col],
+                                32 + ((row + col) % 200) as u8,
+                                "Y mismatch at ({col},{row}) for {w}x{h}"
+                            );
+                        }
+                    }
+                    for row in 0..(ah / 2) {
+                        for pair in 0..(aw / 2) {
+                            let off = row * aw + pair * 2;
+                            assert_eq!(uv[off], 90 + (pair % 40) as u8);
+                            assert_eq!(uv[off + 1], 150 + (row % 40) as u8);
+                        }
+                    }
+                    FRAME_BUFFER_POOL.recycle(y);
+                    FRAME_BUFFER_POOL.recycle(uv);
+                }
+                _ => panic!("expected Nv12 frame"),
+            }
+        }
+
+        // Truncated UV plane claiming 65x37 must be rejected without panicking.
+        let y_ok = vec![80u8; 128 * 37];
+        let uv_short = vec![128u8; 128 * 10];
+        push_nv12_planes(&y_ok, 128, &uv_short, 128, 65, 37);
+        assert!(lock_unpoison(&LATEST_FRAME).is_none());
+
+        FRAME_BUFFER_POOL.clear();
+    }
+
+    #[test]
     fn frame_buffer_pool_recycles_without_reallocating() {
         let pool = FrameBufferPool::new();
         let mut y0 = pool.take(1920 * 1080);
@@ -1764,7 +1995,7 @@ mod tests {
 
     #[test]
     fn vcam_worker_stop_before_start_never_deadlocks() {
-        let _serial = lock_unpoison(&LATEST_FRAME_TEST_LOCK);
+        let _serial = lock_unpoison(&VCAM_TEST_SERIAL_LOCK);
         let queue_name = unique_test_queue_name();
 
         // Simulate `init_cam(true)` immediately followed by `init_cam(false)`
@@ -1904,7 +2135,7 @@ mod tests {
 
     #[test]
     fn bench_vc_handoff_polling_vs_condvar() {
-        let _serial = lock_unpoison(&LATEST_FRAME_TEST_LOCK);
+        let _serial = lock_unpoison(&VCAM_TEST_SERIAL_LOCK);
         for (label, use_cv) in [("legacy_5ms_poll", false), ("condvar_wakeup", true)] {
             set_condvar_wakeup(use_cv);
             *lock_unpoison(&LATEST_FRAME) = None;

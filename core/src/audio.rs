@@ -783,30 +783,58 @@ impl AudioPlayer {
     /// Zero-copy fast path for pushing native-endian packed `f32` PCM bytes
     /// (e.g. directly from FFmpeg `swr_convert` 32-byte-aligned output buffers)
     /// without allocating or copying into an intermediate `Vec<f32>`.
-    /// Falls back to a reusable scratch buffer if `raw_bytes` is not 4-byte aligned.
+    /// Trims partial trailing bytes/channels cleanly and falls back to a reusable
+    /// scratch buffer if `raw_bytes` is not 4-byte aligned (zero pointer-cast UB).
     pub fn push_ne_f32_bytes(&mut self, raw_bytes: &[u8], av_delta_ms: Option<f32>) {
-        let usable_bytes = raw_bytes.len() & !3;
-        if usable_bytes == 0 {
-            return;
-        }
-        let slice = &raw_bytes[..usable_bytes];
-        // Safety: `f32` has no invalid bit patterns and `align_to` splits out any
-        // unaligned prefix/suffix bytes safely.
-        let (prefix, aligned, suffix) = unsafe { slice.align_to::<f32>() };
-        if prefix.is_empty() && suffix.is_empty() {
-            self.push_samples(aligned, av_delta_ms);
-            return;
-        }
-        let sample_count = usable_bytes / 4;
         let mut scratch = std::mem::take(&mut self.byte_decode_scratch);
-        scratch.clear();
-        scratch.reserve(sample_count);
-        for chunk in slice.as_chunks::<4>().0 {
-            scratch.push(f32::from_ne_bytes(*chunk));
-        }
-        self.push_samples(&scratch, av_delta_ms);
+        let channels = self.channels;
+        decode_or_borrow_ne_f32_samples(raw_bytes, channels, &mut scratch, |samples, _| {
+            self.push_samples(samples, av_delta_ms);
+        });
         self.byte_decode_scratch = scratch;
     }
+}
+
+/// Core alignment-safe decoder/borrower for native-endian packed `f32` PCM byte
+/// slices shared by `AudioPlayer::push_ne_f32_bytes` and headless unit/integration
+/// tests. Passes `(samples, used_zero_copy_aligned)` to `on_samples` with whole
+/// multi-channel frames only, dropping any truncated 1..3 trailing bytes or
+/// partial interleaved frames without UB.
+pub(crate) fn decode_or_borrow_ne_f32_samples<F>(
+    raw_bytes: &[u8],
+    channels: usize,
+    scratch: &mut Vec<f32>,
+    on_samples: F,
+) -> bool
+where
+    F: FnOnce(&[f32], bool),
+{
+    let Some(frame_bytes) = channels.checked_mul(std::mem::size_of::<f32>()) else {
+        return false;
+    };
+    if frame_bytes == 0 {
+        return false;
+    }
+    let usable_bytes = (raw_bytes.len() / frame_bytes) * frame_bytes;
+    if usable_bytes == 0 {
+        return false;
+    }
+    let slice = &raw_bytes[..usable_bytes];
+    // Safety: `f32` has no invalid bit patterns and `align_to` splits out any
+    // unaligned prefix/suffix bytes safely without constructing an unaligned `&[f32]`.
+    let (prefix, aligned, suffix) = unsafe { slice.align_to::<f32>() };
+    if prefix.is_empty() && suffix.is_empty() {
+        on_samples(aligned, true);
+        return true;
+    }
+    let sample_count = usable_bytes / std::mem::size_of::<f32>();
+    scratch.clear();
+    scratch.reserve(sample_count);
+    for chunk in slice.as_chunks::<4>().0 {
+        scratch.push(f32::from_ne_bytes(*chunk));
+    }
+    on_samples(scratch, false);
+    true
 }
 
 impl Drop for AudioPlayer {
@@ -1061,6 +1089,93 @@ mod tests {
         assert!(over2);
         assert_eq!(cons.occupied_len(), 4);
         assert_eq!(cons.occupied_len() % 2, 0);
+    }
+
+    #[test]
+    fn test_ne_f32_bytes_aligned_unaligned_and_truncated_tail_safety() {
+        let expected: [f32; 4] = [-0.75, 0.25, 0.5, -0.125]; // 2 stereo frames
+        let mut aligned_u32 = [0u32; 6];
+        let aligned_bytes: &mut [u8] = unsafe {
+            std::slice::from_raw_parts_mut(aligned_u32.as_mut_ptr() as *mut u8, aligned_u32.len() * 4)
+        };
+        for (i, sample) in expected.iter().enumerate() {
+            aligned_bytes[i * 4..(i + 1) * 4].copy_from_slice(&sample.to_ne_bytes());
+        }
+        // Trailing 3 garbage bytes after 2 stereo frames (16 + 3 = 19 bytes).
+        aligned_bytes[16..19].copy_from_slice(&[0xDE, 0xAD, 0xBE]);
+
+        // 1. 4-byte aligned buffer takes zero-copy branch without touching scratch.
+        let (mut prod, mut cons) = HeapRb::<f32>::new(32).split();
+        let mut scratch = Vec::new();
+        let mut saw_zero_copy = false;
+        assert!(decode_or_borrow_ne_f32_samples(
+            &aligned_bytes[..19],
+            2,
+            &mut scratch,
+            |samples, zero_copy| {
+                saw_zero_copy = zero_copy;
+                let (written, overrun) = push_aligned_f32_frames(&mut prod, 2, samples);
+                assert_eq!(written, 4);
+                assert!(!overrun);
+            },
+        ));
+        assert!(saw_zero_copy, "4-byte aligned buffer must use zero-copy align_to path");
+        assert_eq!(scratch.capacity(), 0, "aligned path must perform zero scratch allocations");
+        let got: Vec<f32> = (0..4).map(|_| cons.try_pop().unwrap()).collect();
+        assert_eq!(got, expected);
+
+        // 2. Unaligned offsets (+1, +2, +3) from a 4-byte-aligned base plus trailing
+        //    partial bytes must never UB and must reuse `scratch` with zero reallocation.
+        let mut unaligned_words = [0xAAAA_AAAAu32; 8];
+        let unaligned_storage: &mut [u8] = unsafe {
+            std::slice::from_raw_parts_mut(
+                unaligned_words.as_mut_ptr() as *mut u8,
+                unaligned_words.len() * 4,
+            )
+        };
+        let mut first_scratch_ptr: Option<*const f32> = None;
+        for offset in 1usize..=3 {
+            for (i, sample) in expected.iter().enumerate() {
+                let start = offset + i * 4;
+                unaligned_storage[start..start + 4].copy_from_slice(&sample.to_ne_bytes());
+            }
+            // Append 5 extra bytes (1 stray f32 + 1 byte = incomplete 3rd stereo frame).
+            let slice = &unaligned_storage[offset..offset + 16 + 5];
+            let mut used_zero_copy = true;
+            assert!(decode_or_borrow_ne_f32_samples(
+                slice,
+                2,
+                &mut scratch,
+                |samples, zero_copy| {
+                    used_zero_copy = zero_copy;
+                    let (written, overrun) = push_aligned_f32_frames(&mut prod, 2, samples);
+                    assert_eq!(written, 4);
+                    assert!(!overrun);
+                },
+            ));
+            assert!(!used_zero_copy, "offset +{offset} must use unaligned scratch fallback");
+            if let Some(prev_ptr) = first_scratch_ptr {
+                assert_eq!(scratch.as_ptr(), prev_ptr, "scratch must be reused without reallocating");
+            } else {
+                first_scratch_ptr = Some(scratch.as_ptr());
+            }
+            let got_unaligned: Vec<f32> = (0..4).map(|_| cons.try_pop().unwrap()).collect();
+            assert_eq!(got_unaligned, expected, "sample mismatch at offset +{offset}");
+            assert_eq!(cons.occupied_len(), 0);
+        }
+
+        // 3. Buffers smaller than one complete channel frame (< 8 bytes for stereo,
+        //    or 0 channels) are safely ignored with zero writes.
+        for short_len in 0..=7 {
+            let called = decode_or_borrow_ne_f32_samples(
+                &unaligned_storage[1..1 + short_len],
+                2,
+                &mut scratch,
+                |_, _| panic!("short buffer of {short_len} bytes must not invoke callback"),
+            );
+            assert!(!called);
+        }
+        assert!(!decode_or_borrow_ne_f32_samples(&aligned_bytes[..16], 0, &mut scratch, |_, _| {}));
     }
 
     #[test]
