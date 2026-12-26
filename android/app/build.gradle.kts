@@ -1,12 +1,12 @@
 import com.android.build.api.variant.FilterConfiguration
 import java.util.Properties
 
-val appVersionName = "1.1.0"
-val baseVersionCode = 2 // Strictly > v1.0.0 (versionCode = 1)
+val appVersionName = "1.2.0"
+val baseVersionCode = 3 // Strictly > v1.1.0 (baseVersionCode = 2)
 val abiVersionOffsets = mapOf<String?, Int>(
-    null to 10_000,          // universal:   10002 (> 1)
-    "armeabi-v7a" to 20_000, // armeabi-v7a: 20002 (> universal)
-    "arm64-v8a" to 30_000,   // arm64-v8a:   30002 (> armeabi-v7a > universal)
+    null to 10_000,          // universal:   10003 (> 10002)
+    "armeabi-v7a" to 20_000, // armeabi-v7a: 20003 (> 20002 > universal)
+    "arm64-v8a" to 30_000,   // arm64-v8a:   30003 (> 30002 > armeabi-v7a > universal)
 )
 
 plugins {

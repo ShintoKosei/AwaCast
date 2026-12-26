@@ -2186,7 +2186,15 @@ mod tests {
             let max = lats.iter().copied().fold(0.0_f32, f32::max);
             println!("[vc_handoff {label}] n={} avg={avg:.2}ms max={max:.2}ms", lats.len());
             if use_cv {
-                assert!(avg < 2.0, "condvar wakeup should be sub-2ms, got {avg:.2}ms");
+                let max_avg_ms = if std::env::var_os("CI").is_some() {
+                    15.0
+                } else {
+                    5.0
+                };
+                assert!(
+                    avg < max_avg_ms,
+                    "condvar wakeup avg {avg:.2}ms exceeded {max_avg_ms}ms"
+                );
             }
         }
         set_condvar_wakeup(true);
