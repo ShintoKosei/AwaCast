@@ -8,6 +8,7 @@ add_library(awacast-dshow-vcam SHARED
     tiny-nv12-scale.c
     sleepto.h
     sleepto.c
+    vcam_raii.hpp
     awacast_dshow_filter.cpp
     awacast-dshow-vcam.def
 )
@@ -19,6 +20,10 @@ set_target_properties(awacast-dshow-vcam PROPERTIES
     PREFIX ""
     OUTPUT_NAME "awacast-dshow-vcam"
 )
+
+if(MSVC)
+    target_compile_options(awacast-dshow-vcam PRIVATE /W4)
+endif()
 
 target_compile_definitions(awacast-dshow-vcam PRIVATE
     UNICODE
