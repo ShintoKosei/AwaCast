@@ -186,10 +186,10 @@ class VideoPage extends StatelessWidget {
 
           const SizedBox(height: 8),
           AdaptiveSectionTitle(s.secLiveStats, settings: settings),
-          // Leaf telemetry listener — only this card repaints every 650ms
-          ValueListenableBuilder<int>(
-            valueListenable: controller.telemetryTick,
-            builder: (context, _, _) {
+          // Leaf telemetry listener — only repaints when telemetry values change
+          ValueListenableBuilder<TelemetrySnapshot>(
+            valueListenable: controller.telemetry,
+            builder: (context, t, _) {
               return AdaptiveGroupCard(
                 settings: settings,
                 padding: const EdgeInsets.all(16),
@@ -198,45 +198,45 @@ class VideoPage extends StatelessWidget {
                     spacing: 12,
                     runSpacing: 12,
                     children: [
-                      _MetricTile('FPS', controller.clientFps.toStringAsFixed(1)),
+                      _MetricTile('FPS', t.clientFps.toStringAsFixed(1)),
                       _MetricTile('Bitrate',
-                          '${controller.bitrateMbps.toStringAsFixed(2)} Mbps'),
+                          '${t.bitrateMbps.toStringAsFixed(2)} Mbps'),
                       _MetricTile(
-                        controller.latencyMode == 'e2e_estimated'
-                            ? (controller.encodeMs > 0
+                        t.latencyMode == 'e2e_estimated'
+                            ? (t.encodeMs > 0
                                 ? (settings.isZh ? '估算总延迟' : 'Est. E2E')
                                 : (settings.isZh ? '传输+解码' : 'Transport+Decode'))
                             : (settings.isZh ? '本地解码延迟' : 'Local Pipe'),
-                        controller.latencyMode == 'e2e_estimated'
-                            ? (controller.encodeMs > 0
-                                ? '~${controller.totalLatencyMs.toStringAsFixed(0)} ms'
-                                : '${controller.totalLatencyMs.toStringAsFixed(1)} ms')
-                            : '${controller.decodePipelineMs.toStringAsFixed(1)} ms',
+                        t.latencyMode == 'e2e_estimated'
+                            ? (t.encodeMs > 0
+                                ? '~${t.totalLatencyMs.toStringAsFixed(0)} ms'
+                                : '${t.totalLatencyMs.toStringAsFixed(1)} ms')
+                            : '${t.decodePipelineMs.toStringAsFixed(1)} ms',
                       ),
-                      if (controller.encodeMs > 0)
+                      if (t.encodeMs > 0)
                         _MetricTile(
                           settings.isZh ? '编码 (手机)' : 'Encode',
-                          '${controller.encodeMs.toStringAsFixed(1)} ms',
+                          '${t.encodeMs.toStringAsFixed(1)} ms',
                         ),
                       _MetricTile(
                         settings.isZh ? '传输 (RTT/2)' : 'Transport',
-                        controller.transportMs > 0
-                            ? '${controller.transportMs.toStringAsFixed(1)} ms'
+                        t.transportMs > 0
+                            ? '${t.transportMs.toStringAsFixed(1)} ms'
                             : '—',
                       ),
                       _MetricTile(
                         settings.isZh ? '解码' : 'Decode',
-                        '${controller.decodeMs.toStringAsFixed(1)} ms',
+                        '${t.decodeMs.toStringAsFixed(1)} ms',
                       ),
                       _MetricTile(
                         settings.isZh ? '缓冲' : 'Buffer',
-                        '${controller.bufferMs.toStringAsFixed(1)} ms',
+                        '${t.bufferMs.toStringAsFixed(1)} ms',
                       ),
                       _MetricTile('VC Handoff',
-                          '${controller.vcHandoffMs.toStringAsFixed(1)} ms'),
+                          '${t.vcHandoffMs.toStringAsFixed(1)} ms'),
                       _MetricTile(
-                          'CPU', '${controller.clientCpu.toStringAsFixed(1)}%'),
-                      _MetricTile('Dropped', '${controller.droppedFrames}'),
+                          'CPU', '${t.clientCpu.toStringAsFixed(1)}%'),
+                      _MetricTile('Dropped', '${t.droppedFrames}'),
                     ],
                   ),
                 ],

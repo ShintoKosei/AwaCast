@@ -159,9 +159,7 @@ class _DesktopShellState extends State<DesktopShell> {
                             child: ConstrainedBox(
                               constraints: const BoxConstraints(maxWidth: 820),
                               child: ListenableBuilder(
-                                listenable: Listenable.merge(
-                                  [ctrl, ctrl.telemetryTick],
-                                ),
+                                listenable: ctrl,
                                 builder: (ctx, _) => _buildFloatingDock(
                                   ctx,
                                   settings,
@@ -258,9 +256,9 @@ class _DesktopShellState extends State<DesktopShell> {
               ),
             ),
             const SizedBox(width: 12),
-            // Isolated engine status indicator
+            // Isolated engine status indicator (structural state only — zero telemetry churn)
             ListenableBuilder(
-              listenable: Listenable.merge([ctrl, ctrl.telemetryTick]),
+              listenable: ctrl,
               builder: (_, _) {
                 final dotColor = !ctrl.backendReady
                     ? const Color(0xFFD97706)
@@ -532,45 +530,6 @@ class _DesktopShellState extends State<DesktopShell> {
             ? ctrl.activeDeviceLabel
             : ctrl.hostIp);
 
-    final bool isE2e = ctrl.latencyMode == 'e2e_estimated';
-    final bool hasEncodeMs = ctrl.encodeMs > 0;
-    final String latencyLabel = isE2e
-        ? (hasEncodeMs
-            ? '~${ctrl.totalLatencyMs.toStringAsFixed(0)} ms'
-            : (settings.isZh
-                ? '传输+解码 ${ctrl.totalLatencyMs.toStringAsFixed(1)} ms'
-                : 'Net+Dec ${ctrl.totalLatencyMs.toStringAsFixed(1)} ms'))
-        : (settings.isZh
-            ? '解码 ${ctrl.decodePipelineMs.toStringAsFixed(1)} ms'
-            : 'Decode ${ctrl.decodePipelineMs.toStringAsFixed(1)} ms');
-    final String? latencyTooltip = (isConnected && !isPush)
-        ? (isE2e
-            ? (hasEncodeMs
-                ? (settings.isZh
-                    ? '编码 ${ctrl.encodeMs.toStringAsFixed(1)} ms · 传输 ${ctrl.transportMs.toStringAsFixed(1)} ms · 解码/缓冲 ${ctrl.decodePipelineMs.toStringAsFixed(1)} ms'
-                    : 'Encode ${ctrl.encodeMs.toStringAsFixed(1)} ms · Transport ${ctrl.transportMs.toStringAsFixed(1)} ms · Decode/Buf ${ctrl.decodePipelineMs.toStringAsFixed(1)} ms')
-                : (settings.isZh
-                    ? '传输+解码 ${ctrl.totalLatencyMs.toStringAsFixed(1)} ms · 传输 ${ctrl.transportMs.toStringAsFixed(1)} ms · 解码/缓冲 ${ctrl.decodePipelineMs.toStringAsFixed(1)} ms'
-                    : 'Transport+Decode ${ctrl.totalLatencyMs.toStringAsFixed(1)} ms · Transport ${ctrl.transportMs.toStringAsFixed(1)} ms · Decode/Buf ${ctrl.decodePipelineMs.toStringAsFixed(1)} ms'))
-            : (settings.isZh
-                ? '仅本地管线延迟 · 解码 ${ctrl.decodeMs.toStringAsFixed(1)} ms · 缓冲 ${ctrl.bufferMs.toStringAsFixed(1)} ms'
-                : 'Local pipeline only · Decode ${ctrl.decodeMs.toStringAsFixed(1)} ms · Buffer ${ctrl.bufferMs.toStringAsFixed(1)} ms'))
-        : null;
-
-    final String subText = isPush
-        ? (ctrl.receiverPublisherConnected
-            ? '${s.publisherConnected} · ${ctrl.clientFps.toStringAsFixed(0)} FPS · ${settings.isZh ? '解码' : 'Decode'} ${ctrl.decodePipelineMs.toStringAsFixed(1)} ms'
-            : (ctrl.receiverRunning
-                ? s.waitingPublisher
-                : (settings.isZh ? '收流待机' : 'Receiver Standby')))
-        : (isStopping
-            ? (settings.isZh ? '正在停止...' : 'Stopping...')
-            : isConnecting
-                ? '${s.connecting} · ${ctrl.protocol.toUpperCase()}'
-                : ctrl.isStreaming
-                    ? '${ctrl.clientFps.toStringAsFixed(0)} FPS · $latencyLabel · ${ctrl.protocol.toUpperCase()}'
-                    : '${s.standby} · ${ctrl.protocol.toUpperCase()}');
-
     return AdaptiveFloatingSurface(
       settings: settings,
       backdrop: _backdrop,
@@ -623,11 +582,55 @@ class _DesktopShellState extends State<DesktopShell> {
                               color: cs.onSurface,
                             ),
                           ),
-                          if (latencyTooltip != null)
-                            Tooltip(
-                              message: latencyTooltip,
-                              waitDuration: const Duration(milliseconds: 200),
-                              child: Text(
+                          // Isolate 650ms FPS/latency text updates to this leaf widget so
+                          // the dock glass surface and action buttons never rebuild.
+                          ValueListenableBuilder<TelemetrySnapshot>(
+                            valueListenable: ctrl.telemetry,
+                            builder: (_, t, _) {
+                              final bool isE2e =
+                                  t.latencyMode == 'e2e_estimated';
+                              final bool hasEncodeMs = t.encodeMs > 0;
+                              final String latencyLabel = isE2e
+                                  ? (hasEncodeMs
+                                      ? '~${t.totalLatencyMs.toStringAsFixed(0)} ms'
+                                      : (settings.isZh
+                                          ? '传输+解码 ${t.totalLatencyMs.toStringAsFixed(1)} ms'
+                                          : 'Net+Dec ${t.totalLatencyMs.toStringAsFixed(1)} ms'))
+                                  : (settings.isZh
+                                      ? '解码 ${t.decodePipelineMs.toStringAsFixed(1)} ms'
+                                      : 'Decode ${t.decodePipelineMs.toStringAsFixed(1)} ms');
+                              final String? latencyTooltip = (isConnected &&
+                                      !isPush)
+                                  ? (isE2e
+                                      ? (hasEncodeMs
+                                          ? (settings.isZh
+                                              ? '编码 ${t.encodeMs.toStringAsFixed(1)} ms · 传输 ${t.transportMs.toStringAsFixed(1)} ms · 解码/缓冲 ${t.decodePipelineMs.toStringAsFixed(1)} ms'
+                                              : 'Encode ${t.encodeMs.toStringAsFixed(1)} ms · Transport ${t.transportMs.toStringAsFixed(1)} ms · Decode/Buf ${t.decodePipelineMs.toStringAsFixed(1)} ms')
+                                          : (settings.isZh
+                                              ? '传输+解码 ${t.totalLatencyMs.toStringAsFixed(1)} ms · 传输 ${t.transportMs.toStringAsFixed(1)} ms · 解码/缓冲 ${t.decodePipelineMs.toStringAsFixed(1)} ms'
+                                              : 'Transport+Decode ${t.totalLatencyMs.toStringAsFixed(1)} ms · Transport ${t.transportMs.toStringAsFixed(1)} ms · Decode/Buf ${t.decodePipelineMs.toStringAsFixed(1)} ms'))
+                                      : (settings.isZh
+                                          ? '仅本地管线延迟 · 解码 ${t.decodeMs.toStringAsFixed(1)} ms · 缓冲 ${t.bufferMs.toStringAsFixed(1)} ms'
+                                          : 'Local pipeline only · Decode ${t.decodeMs.toStringAsFixed(1)} ms · Buffer ${t.bufferMs.toStringAsFixed(1)} ms'))
+                                  : null;
+                              final String subText = isPush
+                                  ? (ctrl.receiverPublisherConnected
+                                      ? '${s.publisherConnected} · ${t.clientFps.toStringAsFixed(0)} FPS · ${settings.isZh ? '解码' : 'Decode'} ${t.decodePipelineMs.toStringAsFixed(1)} ms'
+                                      : (ctrl.receiverRunning
+                                          ? s.waitingPublisher
+                                          : (settings.isZh
+                                              ? '收流待机'
+                                              : 'Receiver Standby')))
+                                  : (isStopping
+                                      ? (settings.isZh
+                                          ? '正在停止...'
+                                          : 'Stopping...')
+                                      : isConnecting
+                                          ? '${s.connecting} · ${ctrl.protocol.toUpperCase()}'
+                                          : ctrl.isStreaming
+                                              ? '${t.clientFps.toStringAsFixed(0)} FPS · $latencyLabel · ${ctrl.protocol.toUpperCase()}'
+                                              : '${s.standby} · ${ctrl.protocol.toUpperCase()}');
+                              final text = Text(
                                 subText,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
@@ -635,18 +638,18 @@ class _DesktopShellState extends State<DesktopShell> {
                                   fontSize: 11.5,
                                   color: cs.onSurfaceVariant,
                                 ),
-                              ),
-                            )
-                          else
-                            Text(
-                              subText,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: cs.onSurfaceVariant,
-                              ),
-                            ),
+                              );
+                              if (latencyTooltip != null) {
+                                return Tooltip(
+                                  message: latencyTooltip,
+                                  waitDuration:
+                                      const Duration(milliseconds: 200),
+                                  child: text,
+                                );
+                              }
+                              return text;
+                            },
+                          ),
                         ],
                       ),
                     ),

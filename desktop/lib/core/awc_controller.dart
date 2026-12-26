@@ -35,6 +35,103 @@ class AudioDeviceItem {
   final bool isDefault;
 }
 
+@immutable
+class TelemetrySnapshot {
+  const TelemetrySnapshot({
+    this.clientFps = 0,
+    this.bitrateMbps = 0,
+    this.clientCpu = 0,
+    this.latencyMode = 'local_only',
+    this.totalLatencyMs = 0,
+    this.encodeMs = 0,
+    this.transportMs = 0,
+    this.rttMs = 0,
+    this.decodeMs = 0,
+    this.bufferMs = 0,
+    this.decodePipelineMs = 0,
+    this.vcHandoffMs = 0,
+    this.droppedFrames = 0,
+    this.audioPlaying = false,
+    this.audioBufferMs = 0,
+    this.audioEffectiveTargetMs = 55.0,
+    this.audioHwLatencyMs = 0,
+    this.audioAvSyncMs = 0,
+    this.nativePreviewFps = 0,
+  });
+
+  final double clientFps;
+  final double bitrateMbps;
+  final double clientCpu;
+  final String latencyMode;
+  final double totalLatencyMs;
+  final double encodeMs;
+  final double transportMs;
+  final double rttMs;
+  final double decodeMs;
+  final double bufferMs;
+  final double decodePipelineMs;
+  final double vcHandoffMs;
+  final int droppedFrames;
+  final bool audioPlaying;
+  final double audioBufferMs;
+  final double audioEffectiveTargetMs;
+  final double audioHwLatencyMs;
+  final double audioAvSyncMs;
+  final double nativePreviewFps;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TelemetrySnapshot &&
+          clientFps == other.clientFps &&
+          bitrateMbps == other.bitrateMbps &&
+          clientCpu == other.clientCpu &&
+          latencyMode == other.latencyMode &&
+          totalLatencyMs == other.totalLatencyMs &&
+          encodeMs == other.encodeMs &&
+          transportMs == other.transportMs &&
+          rttMs == other.rttMs &&
+          decodeMs == other.decodeMs &&
+          bufferMs == other.bufferMs &&
+          decodePipelineMs == other.decodePipelineMs &&
+          vcHandoffMs == other.vcHandoffMs &&
+          droppedFrames == other.droppedFrames &&
+          audioPlaying == other.audioPlaying &&
+          audioBufferMs == other.audioBufferMs &&
+          audioEffectiveTargetMs == other.audioEffectiveTargetMs &&
+          audioHwLatencyMs == other.audioHwLatencyMs &&
+          audioAvSyncMs == other.audioAvSyncMs &&
+          nativePreviewFps == other.nativePreviewFps;
+
+  @override
+  int get hashCode => Object.hash(
+        clientFps,
+        bitrateMbps,
+        clientCpu,
+        latencyMode,
+        totalLatencyMs,
+        encodeMs,
+        transportMs,
+        rttMs,
+        decodeMs,
+        bufferMs,
+        decodePipelineMs,
+        vcHandoffMs,
+        droppedFrames,
+        audioPlaying,
+        audioBufferMs,
+        audioEffectiveTargetMs,
+        audioHwLatencyMs,
+        audioAvSyncMs,
+        nativePreviewFps,
+      );
+}
+
+double _finiteDouble(dynamic value, [double fallback = 0.0]) {
+  final d = ((value as num?) ?? fallback).toDouble();
+  return d.isFinite ? d : fallback;
+}
+
 class AwcController extends ChangeNotifier {
   AwcController({
     http.Client? httpClient,
@@ -46,9 +143,15 @@ class AwcController extends ChangeNotifier {
 
   static const _nativePreviewChannel = MethodChannel('awacast/native_preview');
 
-  /// High-frequency telemetry tick (650ms) isolated from structural `notifyListeners()`
-  /// so scroll views and form inputs never rebuild on live FPS/CPU/audio updates.
+  /// High-frequency telemetry tick (value-deduplicated) isolated from structural
+  /// `notifyListeners()` so scroll views, video surfaces, and forms never rebuild
+  /// on live FPS/CPU/audio updates.
   final ValueNotifier<int> telemetryTick = ValueNotifier<int>(0);
+
+  /// Value-equated telemetry snapshot notifier; only emits when a displayed metric
+  /// actually changes (0 notifications while idle or steady).
+  final ValueNotifier<TelemetrySnapshot> telemetry =
+      ValueNotifier<TelemetrySnapshot>(const TelemetrySnapshot());
 
   Process? _coreProcess;
   StreamSubscription<String>? _coreStdoutSub;
@@ -82,6 +185,37 @@ class AwcController extends ChangeNotifier {
   void _notifySafe() {
     if (!_disposed) {
       notifyListeners();
+    }
+  }
+
+  TelemetrySnapshot _buildTelemetrySnapshot() => TelemetrySnapshot(
+        clientFps: clientFps,
+        bitrateMbps: bitrateMbps,
+        clientCpu: clientCpu,
+        latencyMode: latencyMode,
+        totalLatencyMs: totalLatencyMs,
+        encodeMs: encodeMs,
+        transportMs: transportMs,
+        rttMs: rttMs,
+        decodeMs: decodeMs,
+        bufferMs: bufferMs,
+        decodePipelineMs: decodePipelineMs,
+        vcHandoffMs: vcHandoffMs,
+        droppedFrames: droppedFrames,
+        audioPlaying: audioPlaying,
+        audioBufferMs: audioBufferMs,
+        audioEffectiveTargetMs: audioEffectiveTargetMs,
+        audioHwLatencyMs: audioHwLatencyMs,
+        audioAvSyncMs: audioAvSyncMs,
+        nativePreviewFps: nativePreviewFps,
+      );
+
+  void _publishTelemetryIfChanged() {
+    if (_telemetryDisposed || _disposed) return;
+    final next = _buildTelemetrySnapshot();
+    if (next != telemetry.value) {
+      telemetry.value = next;
+      telemetryTick.value++;
     }
   }
 
@@ -277,6 +411,7 @@ class AwcController extends ChangeNotifier {
 
   bool get usingNativeTexture =>
       Platform.isWindows && nativeTextureId != null && !nativePreviewFailed;
+  bool get hasNativePreviewFrame => nativePreviewFrameSeq > 0;
 
   // Phone camera remote controls
   bool flashOn = false;
@@ -532,19 +667,30 @@ class AwcController extends ChangeNotifier {
     final prevStreamStopping = streamStopping;
     final prevStreamW = streamWidth;
     final prevStreamH = streamHeight;
+    final prevDecoderMode = decoderRunningMode;
     final prevCamRunning = camRunning;
     final prevCamConnected = camClientConnected;
+    final prevCamBackend = camBackend;
+    final prevCamBackendMode = camBackendMode;
+    final prevWin11Mf = win11MfSupported;
     final prevCamError = camError;
     final prevSessionState = sessionState;
     final prevConnError = connectionError;
+    final prevStatusBanner = statusBanner;
     final prevCamCtl = cameraControlAvailable;
+    final prevHasNativeFrame = hasNativePreviewFrame;
     final prevMediamtxAvail = mediamtxAvailable;
     final prevRecRunning = receiverRunning;
     final prevRecPub = receiverPublisherConnected;
+    final prevRecLocalIp = receiverLocalIp;
     final prevRecUrl = receiverPushUrl;
     final prevRecUsbUrl = receiverUsbPushUrl;
     final prevRecUsbIp = receiverUsbTetherIp;
+    final prevRecError = receiverError;
+    final prevRecAuth = receiverAuthEnabled;
+    final prevRecLoopback = receiverBindLoopbackOnly;
     final prevAdbRev = adbReverseActive;
+    final prevAdbRevDev = adbReverseDeviceId;
 
     streamRunning = (data['running'] as bool?) ?? false;
     streamStopping = (data['stopping'] as bool?) ?? false;
@@ -592,36 +738,36 @@ class AwcController extends ChangeNotifier {
     }
     final stats = data['stats'] as Map<String, dynamic>?;
     if (stats != null) {
-      clientFps = ((stats['client_fps'] as num?) ?? 0).toDouble();
-      bitrateMbps = ((stats['client_rx_mbps'] as num?) ??
-              (stats['client_bitrate_mbps'] as num?) ??
-              0)
-          .toDouble();
-      clientCpu = ((stats['client_cpu_percent'] as num?) ?? 0).toDouble();
+      clientFps = _finiteDouble(stats['client_fps']);
+      bitrateMbps = _finiteDouble(
+        stats['client_rx_mbps'] ?? stats['client_bitrate_mbps'],
+      );
+      clientCpu = _finiteDouble(stats['client_cpu_percent']);
     }
     final lat = data['latency'] as Map<String, dynamic>?;
     if (lat != null) {
       latencyMode = (lat['latency_mode'] as String?) ?? 'local_only';
-      totalLatencyMs = ((lat['total_latency_ms'] as num?) ?? 0).toDouble();
-      encodeMs = ((lat['encode_ms'] as num?) ?? 0).toDouble();
-      transportMs = ((lat['transport_ms'] as num?) ?? 0).toDouble();
-      rttMs = ((lat['rtt_ms'] as num?) ?? 0).toDouble();
-      decodeMs = ((lat['decode_ms'] as num?) ?? 0).toDouble();
-      bufferMs = ((lat['buffer_ms'] as num?) ?? 0).toDouble();
-      decodePipelineMs =
-          ((lat['decode_pipeline_ms'] as num?) ?? (decodeMs + bufferMs))
-              .toDouble();
-      vcHandoffMs = ((lat['vc_handoff_ms'] as num?) ?? 0).toDouble();
+      totalLatencyMs = _finiteDouble(lat['total_latency_ms']);
+      encodeMs = _finiteDouble(lat['encode_ms']);
+      transportMs = _finiteDouble(lat['transport_ms']);
+      rttMs = _finiteDouble(lat['rtt_ms']);
+      decodeMs = _finiteDouble(lat['decode_ms']);
+      bufferMs = _finiteDouble(lat['buffer_ms']);
+      decodePipelineMs = _finiteDouble(
+        lat['decode_pipeline_ms'],
+        decodeMs + bufferMs,
+      );
+      vcHandoffMs = _finiteDouble(lat['vc_handoff_ms']);
       droppedFrames = ((lat['dropped_frames'] as num?) ?? 0).toInt();
     }
     final aud = data['audio'] as Map<String, dynamic>?;
     if (aud != null) {
       audioPlaying = (aud['active'] as bool?) ?? (aud['playing'] as bool?) ?? false;
-      audioBufferMs = ((aud['buffer_ms'] as num?) ?? 0).toDouble();
+      audioBufferMs = _finiteDouble(aud['buffer_ms']);
       audioEffectiveTargetMs =
-          ((aud['target_ms'] as num?) ?? audioTargetBufferMs).toDouble();
-      audioHwLatencyMs = ((aud['hw_latency_ms'] as num?) ?? 0).toDouble();
-      audioAvSyncMs = ((aud['av_sync_ms'] as num?) ?? 0).toDouble();
+          _finiteDouble(aud['target_ms'], audioTargetBufferMs);
+      audioHwLatencyMs = _finiteDouble(aud['hw_latency_ms']);
+      audioAvSyncMs = _finiteDouble(aud['av_sync_ms']);
     }
     final rec = data['receiver'] as Map<String, dynamic>?;
     if (rec != null) {
@@ -653,25 +799,34 @@ class AwcController extends ChangeNotifier {
 
     final structuralChanged = prevSessionState != sessionState ||
         prevConnError != connectionError ||
+        prevStatusBanner != statusBanner ||
         prevCamCtl != cameraControlAvailable ||
+        prevHasNativeFrame != hasNativePreviewFrame ||
         prevStreamRunning != streamRunning ||
         prevStreamStopping != streamStopping ||
         prevStreamW != streamWidth ||
         prevStreamH != streamHeight ||
+        prevDecoderMode != decoderRunningMode ||
         prevCamRunning != camRunning ||
         prevCamConnected != camClientConnected ||
+        prevCamBackend != camBackend ||
+        prevCamBackendMode != camBackendMode ||
+        prevWin11Mf != win11MfSupported ||
         prevCamError != camError ||
         prevMediamtxAvail != mediamtxAvailable ||
         prevRecRunning != receiverRunning ||
         prevRecPub != receiverPublisherConnected ||
+        prevRecLocalIp != receiverLocalIp ||
         prevRecUrl != receiverPushUrl ||
         prevRecUsbUrl != receiverUsbPushUrl ||
         prevRecUsbIp != receiverUsbTetherIp ||
-        prevAdbRev != adbReverseActive;
+        prevRecError != receiverError ||
+        prevRecAuth != receiverAuthEnabled ||
+        prevRecLoopback != receiverBindLoopbackOnly ||
+        prevAdbRev != adbReverseActive ||
+        prevAdbRevDev != adbReverseDeviceId;
 
-    if (!_telemetryDisposed) {
-      telemetryTick.value++;
-    }
+    _publishTelemetryIfChanged();
     _maybePeriodicFeatureSync();
     if (structuralChanged) {
       _notifySafe();
@@ -739,8 +894,13 @@ class AwcController extends ChangeNotifier {
         return;
       }
       if (res != null) {
-        nativePreviewFps = ((res['fps'] as num?) ?? 0).toDouble();
+        final prevHasFrame = hasNativePreviewFrame;
+        nativePreviewFps = _finiteDouble(res['fps']);
         nativePreviewFrameSeq = ((res['frame_seq'] as num?) ?? 0).toInt();
+        _publishTelemetryIfChanged();
+        if (prevHasFrame != hasNativePreviewFrame) {
+          _notifySafe();
+        }
       }
     } catch (_) {}
   }
@@ -753,6 +913,7 @@ class AwcController extends ChangeNotifier {
     _attachedShmName = null;
     nativePreviewFps = 0;
     nativePreviewFrameSeq = 0;
+    _publishTelemetryIfChanged();
     try {
       await _nativePreviewChannel.invokeMethod('detach');
     } catch (_) {}
@@ -1155,6 +1316,7 @@ class AwcController extends ChangeNotifier {
     nativePreviewFrameSeq = 0;
     cameraControlAvailable = false;
     statusBanner = '正在连接 $url ...';
+    _publishTelemetryIfChanged();
     _notifySafe();
 
     await _post('/api/sender/preview_enabled', {'enabled': previewEnabled});
@@ -1213,6 +1375,7 @@ class AwcController extends ChangeNotifier {
     cameraControlAvailable = false;
     connectionError = null;
     statusBanner = null;
+    _publishTelemetryIfChanged();
     _notifySafe();
 
     await _post('/api/sender/stop', {}, timeout: const Duration(seconds: 4));
@@ -1256,10 +1419,20 @@ class AwcController extends ChangeNotifier {
     int? rotation,
   }) async {
     if (_inactive) return;
-    if (width != null) camWidth = width;
-    if (height != null) camHeight = height;
-    if (rotation != null) camRotation = rotation;
-    _notifySafe();
+    bool changed = false;
+    if (width != null && camWidth != width) {
+      camWidth = width;
+      changed = true;
+    }
+    if (height != null && camHeight != height) {
+      camHeight = height;
+      changed = true;
+    }
+    if (rotation != null && camRotation != rotation) {
+      camRotation = rotation;
+      changed = true;
+    }
+    if (changed) _notifySafe();
     if (camRunning) {
       await setVirtualCamEnabled(true);
     }
@@ -1267,44 +1440,61 @@ class AwcController extends ChangeNotifier {
 
   Future<void> setTargetFps(int fps) async {
     if (_inactive) return;
-    targetFps = fps;
-    _notifySafe();
+    if (targetFps != fps) {
+      targetFps = fps;
+      _notifySafe();
+    }
     await _post('/api/sender/target_fps', {'fps': fps});
   }
 
   Future<void> setDecoderMode(String mode) async {
     if (_inactive) return;
-    decoderPref = mode;
-    _notifySafe();
+    if (decoderPref != mode) {
+      decoderPref = mode;
+      _notifySafe();
+    }
     await _post('/api/sender/decoder', {'mode': mode});
   }
 
   Future<void> setLowLatency(bool enabled) async {
     if (_inactive) return;
-    lowLatencyMode = enabled;
-    _notifySafe();
+    if (lowLatencyMode != enabled) {
+      lowLatencyMode = enabled;
+      _notifySafe();
+    }
     await _post('/api/sender/low_latency', {'enabled': enabled});
   }
 
   Future<void> setRtspTransport(String mode) async {
     if (_inactive) return;
-    rtspTransport = mode;
-    _notifySafe();
+    if (rtspTransport != mode) {
+      rtspTransport = mode;
+      _notifySafe();
+    }
     await _post('/api/sender/rtsp_transport', {'mode': mode});
   }
 
   Future<void> setFlip({bool? h, bool? v}) async {
     if (_inactive) return;
-    if (h != null) flipH = h;
-    if (v != null) flipV = v;
-    _notifySafe();
+    bool changed = false;
+    if (h != null && flipH != h) {
+      flipH = h;
+      changed = true;
+    }
+    if (v != null && flipV != v) {
+      flipV = v;
+      changed = true;
+    }
+    if (changed) _notifySafe();
     await _post('/api/flip', {'horizontal': flipH, 'vertical': flipV});
   }
 
   Future<void> setPreviewEnabled(bool enabled) async {
     if (_inactive) return;
-    previewEnabled = enabled;
-    _notifySafe();
+    if (previewEnabled != enabled) {
+      previewEnabled = enabled;
+      _notifySafe();
+    }
     await _post('/api/sender/preview_enabled', {'enabled': enabled});
   }
 
@@ -1496,65 +1686,89 @@ class AwcController extends ChangeNotifier {
 
   Future<void> setAudioEnabled(bool enabled) async {
     if (_inactive) return;
-    audioEnabled = enabled;
-    _notifySafe();
+    if (audioEnabled != enabled) {
+      audioEnabled = enabled;
+      _notifySafe();
+    }
     await _post('/api/audio/enabled', {'enabled': enabled});
   }
 
   Future<void> setAudioDevice(String? name) async {
     if (_inactive) return;
-    selectedAudioDevice = name;
-    _notifySafe();
+    if (selectedAudioDevice != name) {
+      selectedAudioDevice = name;
+      _notifySafe();
+    }
     await _post('/api/audio/device', {'device_name': name});
   }
 
   Future<void> setAudioMuted(bool muted) async {
     if (_inactive) return;
-    audioMuted = muted;
-    _notifySafe();
+    if (audioMuted != muted) {
+      audioMuted = muted;
+      _notifySafe();
+    }
     await _post('/api/audio/muted', {'muted': muted});
   }
 
   Future<void> setAudioVolume(double vol) async {
     if (_inactive) return;
-    audioVolume = vol;
-    _notifySafe();
+    if (audioVolume != vol) {
+      audioVolume = vol;
+      _notifySafe();
+    }
     await _post('/api/audio/volume', {'volume': vol});
   }
 
   Future<void> setAutoLipSync(bool enabled) async {
     if (_inactive) return;
-    autoLipSync = enabled;
-    _notifySafe();
+    if (autoLipSync != enabled) {
+      autoLipSync = enabled;
+      _notifySafe();
+    }
     await _post('/api/audio/lip_sync', {'enabled': enabled});
   }
 
   Future<void> setAudioDelayMs(int ms) async {
     if (_inactive) return;
-    audioDelayMs = ms;
-    _notifySafe();
+    if (audioDelayMs != ms) {
+      audioDelayMs = ms;
+      _notifySafe();
+    }
     await _post('/api/audio/delay', {'delay_ms': ms});
   }
 
   Future<void> setAudioTargetBufferMs(double ms) async {
     if (_inactive) return;
-    audioTargetBufferMs = ms.clamp(10.0, 600.0);
-    _notifySafe();
+    final clamped = ms.clamp(10.0, 600.0);
+    if (audioTargetBufferMs != clamped) {
+      audioTargetBufferMs = clamped;
+      _notifySafe();
+    }
     await _post('/api/audio/target_buffer', {'target_ms': audioTargetBufferMs});
   }
 
   Future<void> setCamBackendMode(String mode) async {
     if (_inactive) return;
-    camBackendMode = mode;
-    _notifySafe();
+    if (camBackendMode != mode) {
+      camBackendMode = mode;
+      _notifySafe();
+    }
     final res = await _post('/api/cam/backend', {'mode': mode});
     if (_inactive) return;
     final cam = res?['cam'] as Map<String, dynamic>?;
     if (cam != null) {
-      camBackend = (cam['backend'] as String?) ?? camBackend;
-      camBackendMode = (cam['backend_mode'] as String?) ?? camBackendMode;
-      win11MfSupported = (cam['win11_mf_supported'] as bool?) ?? win11MfSupported;
-      _notifySafe();
+      final nextBackend = (cam['backend'] as String?) ?? camBackend;
+      final nextMode = (cam['backend_mode'] as String?) ?? camBackendMode;
+      final nextMf = (cam['win11_mf_supported'] as bool?) ?? win11MfSupported;
+      if (nextBackend != camBackend ||
+          nextMode != camBackendMode ||
+          nextMf != win11MfSupported) {
+        camBackend = nextBackend;
+        camBackendMode = nextMode;
+        win11MfSupported = nextMf;
+        _notifySafe();
+      }
     }
   }
 
@@ -1604,6 +1818,7 @@ class AwcController extends ChangeNotifier {
     _http.close();
     if (!_telemetryDisposed) {
       _telemetryDisposed = true;
+      telemetry.dispose();
       telemetryTick.dispose();
     }
     super.dispose();

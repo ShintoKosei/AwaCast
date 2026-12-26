@@ -205,9 +205,9 @@ class AudioPage extends StatelessWidget {
 
           const SizedBox(height: 8),
           AdaptiveSectionTitle(s.secAudioStats, settings: settings),
-          ValueListenableBuilder<int>(
-            valueListenable: controller.telemetryTick,
-            builder: (context, _, _) {
+          ValueListenableBuilder<TelemetrySnapshot>(
+            valueListenable: controller.telemetry,
+            builder: (context, t, _) {
               return AdaptiveGroupCard(
                 settings: settings,
                 padding: const EdgeInsets.all(16),
@@ -217,15 +217,15 @@ class AudioPage extends StatelessWidget {
                     runSpacing: 12,
                     children: [
                       _AudioStat('Status',
-                          controller.audioPlaying ? 'Playing' : 'Idle'),
+                          t.audioPlaying ? 'Playing' : 'Idle'),
                       _AudioStat('Buffer',
-                          '${controller.audioBufferMs.toStringAsFixed(1)} ms'),
+                          '${t.audioBufferMs.toStringAsFixed(1)} ms'),
                       _AudioStat('Target',
-                          '${controller.audioEffectiveTargetMs.toStringAsFixed(0)} ms'),
+                          '${t.audioEffectiveTargetMs.toStringAsFixed(0)} ms'),
                       _AudioStat('DAC HW',
-                          '${controller.audioHwLatencyMs.toStringAsFixed(1)} ms'),
+                          '${t.audioHwLatencyMs.toStringAsFixed(1)} ms'),
                       _AudioStat('A/V Offset',
-                          '${controller.audioAvSyncMs.toStringAsFixed(1)} ms'),
+                          '${t.audioAvSyncMs.toStringAsFixed(1)} ms'),
                     ],
                   ),
                 ],

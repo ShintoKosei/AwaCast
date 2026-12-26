@@ -224,200 +224,203 @@ class PreviewPage extends StatelessWidget {
     final double stageHeight =
         (MediaQuery.sizeOf(context).height * 0.56).clamp(380.0, 520.0);
 
-    return ListenableBuilder(
-      listenable: Listenable.merge([controller, controller.telemetryTick]),
-      builder: (context, _) {
-        final bool previewActive =
-            controller.isStreaming && controller.previewEnabled;
-        final bool isConnecting = controller.isConnecting;
-        final bool useNative = controller.usingNativeTexture;
-        final double displayFps =
-            (useNative && controller.nativePreviewFps > 0)
-                ? controller.nativePreviewFps
-                : controller.clientFps;
-        final String backendTag = useNative ? 'Native Texture' : 'MJPEG';
-        final String sourceTag = isScreen
-            ? (settings.isZh ? '投屏' : 'Screen')
-            : (settings.isZh ? '相机' : 'Camera');
+    // Built inside the structural `ListenableBuilder(listenable: controller)`:
+    // the GPU Texture / MJPEG surface never rebuilds on 650ms telemetry ticks;
+    // only the leaf HUD telemetry text listens to `controller.telemetry`.
+    final bool previewActive =
+        controller.isStreaming && controller.previewEnabled;
+    final bool isConnecting = controller.isConnecting;
+    final bool useNative = controller.usingNativeTexture;
+    final String backendTag = useNative ? 'Native Texture' : 'MJPEG';
+    final String sourceTag = isScreen
+        ? (settings.isZh ? '投屏' : 'Screen')
+        : (settings.isZh ? '相机' : 'Camera');
 
-        final String targetName = controller.activeDeviceLabel.isNotEmpty
-            ? controller.activeDeviceLabel
-            : controller.hostIp;
+    final String targetName = controller.activeDeviceLabel.isNotEmpty
+        ? controller.activeDeviceLabel
+        : controller.hostIp;
 
-        final Widget idlePlaceholder = Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (isConnecting) ...[
-                SizedBox(
-                  width: 44,
-                  height: 44,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 3.2,
-                    color: cs.primary,
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  settings.isZh
-                      ? '正在连接 $targetName...'
-                      : 'Connecting to $targetName...',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    color: cs.onSurface,
-                  ),
-                ),
-                const SizedBox(height: 5),
-                Text(
-                  settings.isZh
-                      ? '正在等待手机端首帧画面'
-                      : 'Waiting for first video frame',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-              ] else ...[
-                Container(
-                  width: 60,
-                  height: 60,
-                  decoration: BoxDecoration(
-                    color: cs.primaryContainer,
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: AppIcon(
-                    isScreen
-                        ? AppIcons.screenShare(settings)
-                        : AppIcons.preview(settings),
-                    settings: settings,
-                    size: 30,
-                    filled: true,
-                    color: cs.onPrimaryContainer,
-                  ),
-                ),
-                const SizedBox(height: 14),
-                Text(
-                  s.previewIdleTitle,
-                  style: TextStyle(
-                    fontSize: 16.5,
-                    fontWeight: FontWeight.w700,
-                    color: cs.onSurface,
-                  ),
-                ),
-                const SizedBox(height: 5),
-                Text(
-                  s.previewIdleSub,
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        );
-
-        final Widget rawVideoSurface = useNative
-            ? (previewActive &&
-                    (controller.nativePreviewFrameSeq > 0 ||
-                        controller.streamWidth > 0))
-                ? Texture(
-                    textureId: controller.nativeTextureId!,
-                    filterQuality: FilterQuality.medium,
-                  )
-                : idlePlaceholder
-            : MjpegStreamView(
-                url: controller.previewStreamUrl,
-                active: previewActive,
-                headers: controller.coreAuthHeaders,
-                placeholder: idlePlaceholder,
-              );
-
-        // Apply horizontal/vertical mirror & rotation directly on GPU preview surface
-        // so Native Texture and Softcam stay 100% in sync at 0% extra CPU cost.
-        final int quarterTurns = (controller.camRotation ~/ 90) % 4;
-        final Widget videoSurface = previewActive
-            ? Transform.flip(
-                flipX: controller.flipH,
-                flipY: controller.flipV,
-                child: quarterTurns == 0
-                    ? rawVideoSurface
-                    : RotatedBox(
-                        quarterTurns: quarterTurns,
-                        child: rawVideoSurface,
-                      ),
-              )
-            : rawVideoSurface;
-
-        return ClipRRect(
-          borderRadius: BorderRadius.circular(outerRadius),
-          child: Container(
-            height: stageHeight,
-            width: double.infinity,
-            decoration: BoxDecoration(
-              color: previewActive
-                  ? (isDark ? const Color(0xFF0E0B0B) : const Color(0xFF1A1515))
-                  : cs.surfaceContainerLow,
-              borderRadius: BorderRadius.circular(outerRadius),
-              border: Border.all(
-                color: cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.65),
+    final Widget idlePlaceholder = Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (isConnecting) ...[
+            SizedBox(
+              width: 44,
+              height: 44,
+              child: CircularProgressIndicator(
+                strokeWidth: 3.2,
+                color: cs.primary,
               ),
-              gradient: previewActive
-                  ? null
-                  : RadialGradient(
-                      center: const Alignment(-0.35, -0.3),
-                      radius: 1.35,
-                      colors: [
-                        cs.primaryContainer
-                            .withValues(alpha: isDark ? 0.25 : 0.45),
-                        cs.surfaceContainer,
-                      ],
-                    ),
             ),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                // Centered aspect-ratio video filling full stage height on portrait
-                Center(
-                  child: previewActive
-                      ? AspectRatio(
-                          aspectRatio: dynamicAspect,
-                          child: videoSurface,
-                        )
-                      : idlePlaceholder,
+            const SizedBox(height: 16),
+            Text(
+              settings.isZh
+                  ? '正在连接 $targetName...'
+                  : 'Connecting to $targetName...',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+                color: cs.onSurface,
+              ),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              settings.isZh
+                  ? '正在等待手机端首帧画面'
+                  : 'Waiting for first video frame',
+              style: TextStyle(
+                fontSize: 13,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ] else ...[
+            Container(
+              width: 60,
+              height: 60,
+              decoration: BoxDecoration(
+                color: cs.primaryContainer,
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: AppIcon(
+                isScreen
+                    ? AppIcons.screenShare(settings)
+                    : AppIcons.preview(settings),
+                settings: settings,
+                size: 30,
+                filled: true,
+                color: cs.onPrimaryContainer,
+              ),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              s.previewIdleTitle,
+              style: TextStyle(
+                fontSize: 16.5,
+                fontWeight: FontWeight.w700,
+                color: cs.onSurface,
+              ),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              s.previewIdleSub,
+              style: TextStyle(
+                fontSize: 13,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+
+    final Widget rawVideoSurface = useNative
+        ? (previewActive &&
+                (controller.hasNativePreviewFrame ||
+                    controller.streamWidth > 0))
+            ? Texture(
+                textureId: controller.nativeTextureId!,
+                filterQuality: FilterQuality.medium,
+              )
+            : idlePlaceholder
+        : MjpegStreamView(
+            url: controller.previewStreamUrl,
+            active: previewActive,
+            headers: controller.coreAuthHeaders,
+            placeholder: idlePlaceholder,
+          );
+
+    // Apply horizontal/vertical mirror & rotation directly on GPU preview surface
+    // so Native Texture and Softcam stay 100% in sync at 0% extra CPU cost.
+    final int quarterTurns = (controller.camRotation ~/ 90) % 4;
+    final Widget videoSurface = previewActive
+        ? Transform.flip(
+            flipX: controller.flipH,
+            flipY: controller.flipV,
+            child: quarterTurns == 0
+                ? rawVideoSurface
+                : RotatedBox(
+                    quarterTurns: quarterTurns,
+                    child: rawVideoSurface,
+                  ),
+          )
+        : rawVideoSurface;
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(outerRadius),
+      child: Container(
+        height: stageHeight,
+        width: double.infinity,
+        decoration: BoxDecoration(
+          color: previewActive
+              ? (isDark ? const Color(0xFF0E0B0B) : const Color(0xFF1A1515))
+              : cs.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(outerRadius),
+          border: Border.all(
+            color: cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.65),
+          ),
+          gradient: previewActive
+              ? null
+              : RadialGradient(
+                  center: const Alignment(-0.35, -0.3),
+                  radius: 1.35,
+                  colors: [
+                    cs.primaryContainer
+                        .withValues(alpha: isDark ? 0.25 : 0.45),
+                    cs.surfaceContainer,
+                  ],
                 ),
-                // Top-left live telemetry HUD anchored to the OUTER wide stage (never clipped!)
-                Positioned(
-                  left: hudInset,
-                  top: hudInset,
-                  right: hudInset,
-                  child: Align(
-                    alignment: Alignment.topLeft,
-                    child: AdaptiveFloatingSurface(
-                      settings: settings,
-                      backdrop: backdrop,
-                      cornerRadius: innerHudRadius,
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 6),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 8,
-                            height: 8,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: controller.streamRunning
-                                  ? const Color(0xFF10B981)
-                                  : cs.primary,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Flexible(
-                            child: Text(
+        ),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            // Centered aspect-ratio video filling full stage height on portrait
+            Center(
+              child: previewActive
+                  ? AspectRatio(
+                      aspectRatio: dynamicAspect,
+                      child: videoSurface,
+                    )
+                  : idlePlaceholder,
+            ),
+            // Top-left live telemetry HUD anchored to the OUTER wide stage (never clipped!)
+            Positioned(
+              left: hudInset,
+              top: hudInset,
+              right: hudInset,
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: AdaptiveFloatingSurface(
+                  settings: settings,
+                  backdrop: backdrop,
+                  cornerRadius: innerHudRadius,
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: 12, vertical: 6),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 8,
+                        height: 8,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: controller.streamRunning
+                              ? const Color(0xFF10B981)
+                              : cs.primary,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: ValueListenableBuilder<TelemetrySnapshot>(
+                          valueListenable: controller.telemetry,
+                          builder: (_, t, _) {
+                            final double displayFps =
+                                (useNative && t.nativePreviewFps > 0)
+                                    ? t.nativePreviewFps
+                                    : t.clientFps;
+                            return Text(
                               controller.streamRunning
-                                  ? '$sourceTag · $backendTag · ${controller.streamWidth}×${controller.streamHeight} · ${displayFps.toStringAsFixed(0)} FPS · ${controller.bitrateMbps.toStringAsFixed(1)} Mbps'
+                                  ? '$sourceTag · $backendTag · ${controller.streamWidth}×${controller.streamHeight} · ${displayFps.toStringAsFixed(0)} FPS · ${t.bitrateMbps.toStringAsFixed(1)} Mbps'
                                   : '$sourceTag · $backendTag · ${s.standby}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
@@ -426,18 +429,18 @@ class PreviewPage extends StatelessWidget {
                                 fontWeight: FontWeight.w600,
                                 color: cs.onSurface,
                               ),
-                            ),
-                          ),
-                        ],
+                            );
+                          },
+                        ),
                       ),
-                    ),
+                    ],
                   ),
                 ),
-              ],
+              ),
             ),
-          ),
-        );
-      },
+          ],
+        ),
+      ),
     );
   }
 
