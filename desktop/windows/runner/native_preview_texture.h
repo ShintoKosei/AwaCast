@@ -43,12 +43,36 @@ struct PreviewShmHeader {
 
 static_assert(sizeof(PreviewShmHeader) == 128,
               "PreviewShmHeader must be 128 bytes");
+static_assert(std::atomic<uint32_t>::is_always_lock_free,
+              "active_slot must be lock-free for cross-process SHM");
+static_assert(std::atomic<uint64_t>::is_always_lock_free,
+              "frame_seq must be lock-free for cross-process SHM");
+static_assert(offsetof(PreviewShmHeader, magic) == 0, "magic offset mismatch");
+static_assert(offsetof(PreviewShmHeader, version) == 4,
+              "version offset mismatch");
+static_assert(offsetof(PreviewShmHeader, width) == 8, "width offset mismatch");
+static_assert(offsetof(PreviewShmHeader, height) == 12,
+              "height offset mismatch");
+static_assert(offsetof(PreviewShmHeader, stride) == 16,
+              "stride offset mismatch");
+static_assert(offsetof(PreviewShmHeader, format) == 20,
+              "format offset mismatch");
 static_assert(offsetof(PreviewShmHeader, active_slot) == 24,
               "active_slot offset mismatch");
 static_assert(offsetof(PreviewShmHeader, frame_seq) == 32,
               "frame_seq offset mismatch");
+static_assert(offsetof(PreviewShmHeader, slot_capacity) == 40,
+              "slot_capacity offset mismatch");
+static_assert(offsetof(PreviewShmHeader, max_width) == 44,
+              "max_width offset mismatch");
+static_assert(offsetof(PreviewShmHeader, max_height) == 48,
+              "max_height offset mismatch");
 static_assert(offsetof(PreviewShmHeader, slot_width) == 56,
               "slot_width offset mismatch");
+static_assert(offsetof(PreviewShmHeader, slot_height) == 68,
+              "slot_height offset mismatch");
+static_assert(offsetof(PreviewShmHeader, slot_stride) == 80,
+              "slot_stride offset mismatch");
 
 class NativePreviewTexturePlugin {
  public:

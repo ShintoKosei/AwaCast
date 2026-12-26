@@ -25,6 +25,7 @@ bool FlutterWindow::OnCreate() {
       frame.right - frame.left, frame.bottom - frame.top, project_);
   // Ensure that basic setup of the controller was successful.
   if (!flutter_controller_->engine() || !flutter_controller_->view()) {
+    flutter_controller_.reset();
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
@@ -43,32 +44,40 @@ bool FlutterWindow::OnCreate() {
                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
 
   // Register native window + DWM accent color MethodChannel (zero plugin symlinks)
-  static std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
-      window_channel;
-  window_channel =
+  window_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
           flutter_controller_->engine()->messenger(), "awc/window",
           &flutter::StandardMethodCodec::GetInstance());
-  window_channel->SetMethodCallHandler(
+  window_channel_->SetMethodCallHandler(
       [this](const flutter::MethodCall<flutter::EncodableValue>& call,
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
                  result) {
         HWND h = GetHandle();
         const std::string& method = call.method_name();
         if (method == "startDragging") {
-          ReleaseCapture();
-          SendMessage(h, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+          if (h) {
+            ReleaseCapture();
+            SendMessage(h, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+          }
           result->Success();
         } else if (method == "minimize") {
-          ShowWindow(h, SW_MINIMIZE);
+          if (h) {
+            ShowWindow(h, SW_MINIMIZE);
+          }
           result->Success();
         } else if (method == "toggleMaximize") {
-          ShowWindow(h, IsZoomed(h) ? SW_RESTORE : SW_MAXIMIZE);
-          result->Success(flutter::EncodableValue(IsZoomed(h) != 0));
+          if (h) {
+            ShowWindow(h, IsZoomed(h) ? SW_RESTORE : SW_MAXIMIZE);
+            result->Success(flutter::EncodableValue(IsZoomed(h) != 0));
+          } else {
+            result->Success(flutter::EncodableValue(false));
+          }
         } else if (method == "isMaximized") {
-          result->Success(flutter::EncodableValue(IsZoomed(h) != 0));
+          result->Success(flutter::EncodableValue(h != nullptr && IsZoomed(h) != 0));
         } else if (method == "close") {
-          PostMessage(h, WM_CLOSE, 0, 0);
+          if (h) {
+            PostMessage(h, WM_CLOSE, 0, 0);
+          }
           result->Success();
         } else if (method == "getAccentColor") {
           DWORD color = 0xFF0D84FF;
@@ -93,6 +102,10 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (window_channel_) {
+    window_channel_->SetMethodCallHandler(nullptr);
+    window_channel_.reset();
+  }
   if (native_preview_plugin_) {
     native_preview_plugin_->Detach();
     native_preview_plugin_.reset();
@@ -120,7 +133,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_NCCALCSIZE: {
-      if (wparam == TRUE) {
+      if (wparam == TRUE && lparam != 0) {
         auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
         if (IsZoomed(hwnd)) {
           HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -135,13 +148,18 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       break;
     }
     case WM_GETMINMAXINFO: {
-      auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
-      mmi->ptMinTrackSize.x = 920;
-      mmi->ptMinTrackSize.y = 620;
-      return 0;
+      if (lparam != 0) {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+        mmi->ptMinTrackSize.x = 920;
+        mmi->ptMinTrackSize.y = 620;
+        return 0;
+      }
+      break;
     }
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (flutter_controller_ && flutter_controller_->engine()) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
   }
 

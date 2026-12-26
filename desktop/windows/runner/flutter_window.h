@@ -2,7 +2,9 @@
 #define RUNNER_FLUTTER_WINDOW_H_
 
 #include <flutter/dart_project.h>
+#include <flutter/encodable_value.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/method_channel.h>
 
 #include <memory>
 
@@ -32,6 +34,10 @@ class FlutterWindow : public Win32Window {
 
   // Native shared-memory triple-buffered preview texture plugin.
   std::unique_ptr<NativePreviewTexturePlugin> native_preview_plugin_;
+
+  // Window control + DWM accent MethodChannel owned by this window instance.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      window_channel_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

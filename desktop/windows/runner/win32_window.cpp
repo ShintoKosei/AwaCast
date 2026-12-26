@@ -40,7 +40,7 @@ int Scale(int source, double scale_factor) {
 // Dynamically loads the |EnableNonClientDpiScaling| from the User32 module.
 // This API is only needed for PerMonitor V1 awareness mode.
 void EnableFullDpiSupportIfAvailable(HWND hwnd) {
-  HMODULE user32_module = LoadLibraryA("User32.dll");
+  HMODULE user32_module = GetModuleHandleW(L"user32.dll");
   if (!user32_module) {
     return;
   }
@@ -50,7 +50,6 @@ void EnableFullDpiSupportIfAvailable(HWND hwnd) {
   if (enable_non_client_dpi_scaling != nullptr) {
     enable_non_client_dpi_scaling(hwnd);
   }
-  FreeLibrary(user32_module);
 }
 
 }  // namespace
@@ -187,13 +186,19 @@ Win32Window::MessageHandler(HWND hwnd,
       }
       return 0;
 
-    case WM_DPICHANGED: {
-      auto newRectSize = reinterpret_cast<RECT*>(lparam);
-      LONG newWidth = newRectSize->right - newRectSize->left;
-      LONG newHeight = newRectSize->bottom - newRectSize->top;
+    case WM_NCDESTROY:
+      SetWindowLongPtr(hwnd, GWLP_USERDATA, 0);
+      return DefWindowProc(hwnd, message, wparam, lparam);
 
-      SetWindowPos(hwnd, nullptr, newRectSize->left, newRectSize->top, newWidth,
-                   newHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+    case WM_DPICHANGED: {
+      if (lparam != 0) {
+        auto newRectSize = reinterpret_cast<RECT*>(lparam);
+        LONG newWidth = newRectSize->right - newRectSize->left;
+        LONG newHeight = newRectSize->bottom - newRectSize->top;
+
+        SetWindowPos(hwnd, nullptr, newRectSize->left, newRectSize->top,
+                     newWidth, newHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+      }
 
       return 0;
     }
@@ -218,7 +223,7 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
   }
 
-  return DefWindowProc(window_handle_, message, wparam, lparam);
+  return DefWindowProc(hwnd, message, wparam, lparam);
 }
 
 void Win32Window::Destroy() {
@@ -240,6 +245,9 @@ Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
 
 void Win32Window::SetChildContent(HWND content) {
   child_content_ = content;
+  if (!content || !window_handle_) {
+    return;
+  }
   SetParent(content, window_handle_);
   RECT frame = GetClientArea();
 
@@ -250,8 +258,10 @@ void Win32Window::SetChildContent(HWND content) {
 }
 
 RECT Win32Window::GetClientArea() {
-  RECT frame;
-  GetClientRect(window_handle_, &frame);
+  RECT frame = {};
+  if (window_handle_) {
+    GetClientRect(window_handle_, &frame);
+  }
   return frame;
 }
 
