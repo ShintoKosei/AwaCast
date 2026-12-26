@@ -34,6 +34,7 @@ const List<AccentPreset> kAccentPresets = [
 ];
 
 class AppSettings extends ChangeNotifier {
+  bool _disposed = false;
   UiEngine uiEngine = UiEngine.miuix;
   MiuixVersion miuixVersion = MiuixVersion.os4;
   ThemeMode themeMode = ThemeMode.system;
@@ -78,7 +79,9 @@ class AppSettings extends ChangeNotifier {
   }
 
   Future<void> load() async {
-    windowsAccent = await WindowBridge.getAccentColor();
+    final accent = await WindowBridge.getAccentColor();
+    if (_disposed) return;
+    windowsAccent = accent;
     try {
       final f = _settingsFile();
       if (f.existsSync()) {
@@ -118,7 +121,9 @@ class AppSettings extends ChangeNotifier {
         );
       }
     } catch (_) {}
-    notifyListeners();
+    if (!_disposed) {
+      notifyListeners();
+    }
   }
 
   void _save() {
@@ -141,8 +146,15 @@ class AppSettings extends ChangeNotifier {
   }
 
   void update(VoidCallback fn) {
+    if (_disposed) return;
     fn();
     _save();
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
   }
 }

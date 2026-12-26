@@ -36,6 +36,14 @@ class AudioDeviceItem {
 }
 
 class AwcController extends ChangeNotifier {
+  AwcController({
+    http.Client? httpClient,
+    int? initialPort,
+    bool initialBackendReady = false,
+  })  : _http = httpClient ?? http.Client(),
+        _port = initialPort,
+        backendReady = initialBackendReady;
+
   static const _nativePreviewChannel = MethodChannel('awacast/native_preview');
 
   /// High-frequency telemetry tick (650ms) isolated from structural `notifyListeners()`
@@ -43,10 +51,65 @@ class AwcController extends ChangeNotifier {
   final ValueNotifier<int> telemetryTick = ValueNotifier<int>(0);
 
   Process? _coreProcess;
+  StreamSubscription<String>? _coreStdoutSub;
+  StreamSubscription<List<int>>? _coreStderrSub;
   int? _port;
   Timer? _pollTimer;
-  final http.Client _http = http.Client();
+  Timer? _startupAudioTimer;
+  Timer? _startupAdbTimer;
+  Timer? _cameraSwitchSyncTimer;
+  final http.Client _http;
   final String _coreToken = generateSecureToken(32);
+
+  bool _disposed = false;
+  bool _shuttingDown = false;
+  bool _telemetryDisposed = false;
+
+  // Monotonic generation / epoch guards against out-of-order async responses.
+  int _transportEpoch = 0;
+  int _pollGeneration = 0;
+  int _inFlightPolls = 0;
+  int _adbRefreshGen = 0;
+  int _wifiScanGen = 0;
+  int _audioRefreshGen = 0;
+  int _featureSyncGen = 0;
+  int _nativePreviewEpoch = 0;
+  int _receiverOpEpoch = 0;
+
+  bool get isDisposed => _disposed;
+  bool get _inactive => _disposed || _shuttingDown;
+
+  void _notifySafe() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  int _beginTransportTransition() {
+    _pollGeneration++;
+    _featureSyncGen++;
+    _cameraSwitchSyncTimer?.cancel();
+    _cameraSwitchSyncTimer = null;
+    return ++_transportEpoch;
+  }
+
+  void _cancelTimers() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _startupAudioTimer?.cancel();
+    _startupAudioTimer = null;
+    _startupAdbTimer?.cancel();
+    _startupAdbTimer = null;
+    _cameraSwitchSyncTimer?.cancel();
+    _cameraSwitchSyncTimer = null;
+  }
+
+  void _cancelProcessSubscriptions() {
+    unawaited(_coreStdoutSub?.cancel());
+    _coreStdoutSub = null;
+    unawaited(_coreStderrSub?.cancel());
+    _coreStderrSub = null;
+  }
 
   static String generateSecureToken([int numBytes = 32]) {
     final rng = Random.secure();
@@ -85,19 +148,26 @@ class AwcController extends ChangeNotifier {
     return headers;
   }
 
-  bool backendReady = false;
+  bool backendReady;
   String? statusBanner;
   String? connectionError;
   int controlPort = 8080;
   String inputSource = 'camera'; // 'camera' | 'screen'
   bool _manualInputSourceOverride = false;
 
+  void clearConnectionError() {
+    if (connectionError == null && statusBanner == null) return;
+    connectionError = null;
+    statusBanner = null;
+    _notifySafe();
+  }
+
   void setInputSource(String source, {bool manual = true}) {
     final normalized = source.toLowerCase() == 'screen' ? 'screen' : 'camera';
     if (manual) _manualInputSourceOverride = true;
     if (inputSource != normalized) {
       inputSource = normalized;
-      notifyListeners();
+      _notifySafe();
     }
   }
 
@@ -236,8 +306,9 @@ class AwcController extends ChangeNotifier {
   String get previewStreamUrl => '$baseUrl/api/preview.mjpeg';
 
   Future<void> start({Stopwatch? bootWatch}) async {
+    if (_inactive) return;
     await _spawnCore();
-    if (backendReady) {
+    if (!_inactive && backendReady) {
       if (bootWatch != null) {
         debugPrint('[startup] awc_core_ready=+${bootWatch.elapsedMilliseconds}ms');
       }
@@ -247,23 +318,47 @@ class AwcController extends ChangeNotifier {
       unawaited(_post('/api/audio/lip_sync', {'enabled': autoLipSync}));
       unawaited(_post('/api/audio/target_buffer', {'target_ms': audioTargetBufferMs}));
       unawaited(_post('/api/audio/enabled', {'enabled': audioEnabled}));
+      _pollTimer?.cancel();
       _pollTimer = Timer.periodic(
         const Duration(milliseconds: 650),
-        (_) => _pollState(),
+        (_) {
+          if (!_inactive) unawaited(_pollState());
+        },
       );
-      Future.delayed(const Duration(milliseconds: 400), () {
-        if (backendReady) unawaited(refreshAudioDevices());
+      _startupAudioTimer?.cancel();
+      _startupAudioTimer = Timer(const Duration(milliseconds: 400), () {
+        if (!_inactive && backendReady) unawaited(refreshAudioDevices());
       });
-      Future.delayed(const Duration(milliseconds: 1200), () async {
-        if (backendReady) {
+      _startupAdbTimer?.cancel();
+      _startupAdbTimer = Timer(const Duration(milliseconds: 1200), () async {
+        if (!_inactive && backendReady) {
           await refreshAdbDevices();
-          if (bootWatch != null) {
+          if (!_inactive && bootWatch != null) {
             debugPrint('[startup] adb_devices_ready=+${bootWatch.elapsedMilliseconds}ms');
           }
         }
       });
     }
   }
+
+  @visibleForTesting
+  Future<void> pollStateForTest({bool force = false}) =>
+      _pollState(force: force);
+
+  @visibleForTesting
+  void startPollingForTest({
+    Duration interval = const Duration(milliseconds: 650),
+  }) {
+    if (_inactive) return;
+    _pollTimer?.cancel();
+    _pollTimer = Timer.periodic(interval, (_) {
+      if (!_inactive) unawaited(_pollState());
+    });
+  }
+
+  @visibleForTesting
+  Future<void> syncPhoneFeaturesForTest({bool syncSettings = false}) =>
+      _syncPhoneFeatures(syncSettings: syncSettings);
 
   String _resolveCoreExe() {
     final sep = Platform.pathSeparator;
@@ -289,10 +384,11 @@ class AwcController extends ChangeNotifier {
   }
 
   Future<void> _spawnCore() async {
+    if (_inactive) return;
     final exe = _resolveCoreExe();
     if (!File(exe).existsSync()) {
       statusBanner = 'awacast-core.exe not found at $exe';
-      notifyListeners();
+      _notifySafe();
       return;
     }
 
@@ -309,37 +405,61 @@ class AwcController extends ChangeNotifier {
           env['PATH'] = '$ffmpegBin;$existingPath';
         }
       }
-      _coreProcess = await Process.start(
+      final proc = await Process.start(
         exe,
         const ['--port', '0'],
         workingDirectory: File(exe).parent.path,
         environment: env,
       );
-      _coreProcess!.stdout
+      if (_inactive) {
+        proc.kill();
+        return;
+      }
+      _coreProcess = proc;
+      _coreStdoutSub = proc.stdout
           .transform(utf8.decoder)
           .transform(const LineSplitter())
-          .listen((line) {
-        if (line.startsWith('AWACAST_CORE_PORT=') && !completer.isCompleted) {
-          final parsed = int.tryParse(line.substring('AWACAST_CORE_PORT='.length).trim());
-          if (parsed != null) completer.complete(parsed);
-        }
-      });
-      _port = await completer.future.timeout(const Duration(seconds: 6));
+          .listen(
+        (line) {
+          if (line.startsWith('AWACAST_CORE_PORT=') && !completer.isCompleted) {
+            final parsed =
+                int.tryParse(line.substring('AWACAST_CORE_PORT='.length).trim());
+            if (parsed != null) completer.complete(parsed);
+          }
+        },
+        onError: (_) {},
+      );
+      // Continuously drain stderr so child logs can never block on a full OS pipe.
+      _coreStderrSub = proc.stderr.listen((_) {}, onError: (_) {});
+
+      final port = await completer.future.timeout(const Duration(seconds: 6));
+      if (_inactive) {
+        _cancelProcessSubscriptions();
+        proc.kill();
+        if (_coreProcess == proc) _coreProcess = null;
+        return;
+      }
+      _port = port;
       backendReady = true;
       statusBanner = null;
-      notifyListeners();
+      _notifySafe();
     } catch (e) {
+      if (_inactive) return;
+      _cancelProcessSubscriptions();
+      _coreProcess?.kill();
+      _coreProcess = null;
       statusBanner = 'Core start failed: $e';
-      notifyListeners();
+      _notifySafe();
     }
   }
 
   Future<Map<String, dynamic>?> _getJson(String path) async {
-    if (!backendReady || _port == null) return null;
+    if (_inactive || !backendReady || _port == null) return null;
     try {
       final r = await _http
           .get(Uri.parse('$baseUrl$path'), headers: coreAuthHeaders)
           .timeout(const Duration(seconds: 4));
+      if (_inactive) return null;
       if (r.statusCode == 200) {
         final decoded = jsonDecode(r.body);
         if (decoded is Map<String, dynamic>) return decoded;
@@ -349,18 +469,24 @@ class AwcController extends ChangeNotifier {
   }
 
   Future<dynamic> _getRaw(String path) async {
-    if (!backendReady || _port == null) return null;
+    if (_inactive || !backendReady || _port == null) return null;
     try {
       final r = await _http
           .get(Uri.parse('$baseUrl$path'), headers: coreAuthHeaders)
           .timeout(const Duration(seconds: 10));
+      if (_inactive) return null;
       if (r.statusCode == 200) return jsonDecode(r.body);
     } catch (_) {}
     return null;
   }
 
-  Future<Map<String, dynamic>?> _post(String path, Map<String, dynamic> body,
-      {Duration timeout = const Duration(seconds: 5)}) async {
+  Future<Map<String, dynamic>?> _post(
+    String path,
+    Map<String, dynamic> body, {
+    Duration timeout = const Duration(seconds: 5),
+    bool allowDuringShutdown = false,
+  }) async {
+    if (_disposed || (!allowDuringShutdown && _shuttingDown)) return null;
     if (!backendReady || _port == null) return null;
     try {
       final r = await _http
@@ -373,6 +499,7 @@ class AwcController extends ChangeNotifier {
             body: jsonEncode(body),
           )
           .timeout(timeout);
+      if (_disposed || (!allowDuringShutdown && _shuttingDown)) return null;
       if (r.body.isNotEmpty) {
         final decoded = jsonDecode(r.body);
         if (decoded is Map<String, dynamic>) return decoded;
@@ -381,9 +508,25 @@ class AwcController extends ChangeNotifier {
     return null;
   }
 
-  Future<void> _pollState() async {
-    final data = await _getJson('/api/state');
-    if (data == null) return;
+  Future<void> _pollState({bool force = false}) async {
+    if (_inactive || !backendReady || _port == null) return;
+    if (!force && _inFlightPolls > 0) return;
+
+    final pollGen = ++_pollGeneration;
+    final pollEpoch = _transportEpoch;
+    _inFlightPolls++;
+    Map<String, dynamic>? data;
+    try {
+      data = await _getJson('/api/state');
+    } finally {
+      _inFlightPolls--;
+    }
+    if (data == null ||
+        _inactive ||
+        pollGen != _pollGeneration ||
+        pollEpoch != _transportEpoch) {
+      return;
+    }
 
     final prevStreamRunning = streamRunning;
     final prevStreamStopping = streamStopping;
@@ -526,17 +669,19 @@ class AwcController extends ChangeNotifier {
         prevRecUsbIp != receiverUsbTetherIp ||
         prevAdbRev != adbReverseActive;
 
-    telemetryTick.value++;
+    if (!_telemetryDisposed) {
+      telemetryTick.value++;
+    }
     _maybePeriodicFeatureSync();
     if (structuralChanged) {
-      notifyListeners();
+      _notifySafe();
     }
   }
 
   int _featureSyncCounter = 0;
 
   void _maybePeriodicFeatureSync() {
-    if (!streamRunning) {
+    if (_inactive || !streamRunning) {
       _featureSyncCounter = 0;
       return;
     }
@@ -548,26 +693,15 @@ class AwcController extends ChangeNotifier {
   }
 
   Future<void> _attachNativePreview(String shmName, String eventName) async {
-
-  int _featureSyncCounter = 0;
-
-  void _maybePeriodicFeatureSync() {
-    if (!streamRunning) {
-      _featureSyncCounter = 0;
-      return;
-    }
-    _featureSyncCounter++;
-    // Re-sync phone input_source (camera/screen) & lens ranges every ~2.6s (4 * 650ms)
-    if (_featureSyncCounter % 4 == 0) {
-      unawaited(_syncPhoneFeatures());
-    }
-  }
+    if (_inactive) return;
+    final epoch = ++_nativePreviewEpoch;
     _attachingNativePreview = true;
     try {
       final res = await _nativePreviewChannel.invokeMapMethod<String, dynamic>(
         'attach',
         {'shm_name': shmName, 'event_name': eventName},
       );
+      if (_inactive || epoch != _nativePreviewEpoch) return;
       final tid = (res?['texture_id'] as num?)?.toInt();
       if (tid != null && tid >= 0) {
         nativeTextureId = tid;
@@ -579,19 +713,31 @@ class AwcController extends ChangeNotifier {
         nativePreviewFailed = true;
       }
     } catch (_) {
+      if (_inactive || epoch != _nativePreviewEpoch) return;
       nativeTextureId = null;
       _attachedShmName = null;
       nativePreviewFailed = true;
     } finally {
-      _attachingNativePreview = false;
-      notifyListeners();
+      if (epoch == _nativePreviewEpoch) {
+        _attachingNativePreview = false;
+        _notifySafe();
+      }
     }
   }
 
   Future<void> _pollNativePreviewStats() async {
-    if (!usingNativeTexture) return;
+    if (_inactive || !usingNativeTexture) return;
+    final previewEpoch = _nativePreviewEpoch;
+    final transportEpoch = _transportEpoch;
     try {
       final res = await _nativePreviewChannel.invokeMapMethod<String, dynamic>('stats');
+      if (_inactive ||
+          previewEpoch != _nativePreviewEpoch ||
+          transportEpoch != _transportEpoch ||
+          !usingNativeTexture ||
+          !isStreaming) {
+        return;
+      }
       if (res != null) {
         nativePreviewFps = ((res['fps'] as num?) ?? 0).toDouble();
         nativePreviewFrameSeq = ((res['frame_seq'] as num?) ?? 0).toInt();
@@ -601,9 +747,12 @@ class AwcController extends ChangeNotifier {
 
   Future<void> detachNativePreview() async {
     if (!Platform.isWindows) return;
+    _nativePreviewEpoch++;
+    _attachingNativePreview = false;
     nativeTextureId = null;
     _attachedShmName = null;
     nativePreviewFps = 0;
+    nativePreviewFrameSeq = 0;
     try {
       await _nativePreviewChannel.invokeMethod('detach');
     } catch (_) {}
@@ -642,37 +791,42 @@ class AwcController extends ChangeNotifier {
   }
 
   Future<void> setConnectionMode(bool isReceiver) async {
-    if (receiverMode == isReceiver) return;
+    if (_inactive || receiverMode == isReceiver) return;
+    final epoch = _beginTransportTransition();
     receiverMode = isReceiver;
+    _notifySafe();
     if (!isReceiver && adbReverseActive) {
       await clearAdbReverse();
+      if (_inactive || epoch != _transportEpoch) return;
     }
-    notifyListeners();
   }
 
   void setReceiverProtocol(String proto) {
+    if (_inactive || receiverProtocol == proto) return;
     receiverProtocol = proto;
-    notifyListeners();
+    _notifySafe();
   }
 
   void regenerateReceiverCredentials() {
+    if (_inactive) return;
     if (receiverAuthUser.trim().isEmpty) {
       receiverAuthUser = 'awacast';
     }
     receiverAuthPass = generateReceiverPassword(16);
-    notifyListeners();
+    _notifySafe();
   }
 
   void clearReceiverCredentials() {
+    if (_inactive) return;
     receiverAuthUser = '';
     receiverAuthPass = '';
-    notifyListeners();
+    _notifySafe();
   }
 
   void setReceiverBindLoopbackOnly(bool value) {
-    if (receiverBindLoopbackOnly == value) return;
+    if (_inactive || receiverBindLoopbackOnly == value) return;
     receiverBindLoopbackOnly = value;
-    notifyListeners();
+    _notifySafe();
   }
 
   int get activeReceiverPort {
@@ -707,12 +861,14 @@ class AwcController extends ChangeNotifier {
   }
 
   Future<bool> startReceiver() async {
-    if (receiverStarting || receiverStopping) return false;
+    if (_inactive || receiverStarting || receiverStopping) return false;
+    final epoch = _beginTransportTransition();
+    final opEpoch = ++_receiverOpEpoch;
     receiverStarting = true;
     receiverError = null;
     connectionError = null;
     statusBanner = null;
-    notifyListeners();
+    _notifySafe();
     try {
       final res = await _post('/api/receiver/start', {
         'protocol': receiverProtocol,
@@ -727,6 +883,7 @@ class AwcController extends ChangeNotifier {
         'auth_pass': receiverAuthPass,
         'bind_loopback_only': receiverBindLoopbackOnly,
       }, timeout: const Duration(seconds: 6));
+      if (_inactive || epoch != _transportEpoch) return false;
       final rec = res?['receiver'] as Map<String, dynamic>?;
       if (rec != null) _applyReceiverSnapshot(rec);
       final ok = (res?['ok'] as bool?) ?? false;
@@ -737,7 +894,8 @@ class AwcController extends ChangeNotifier {
         statusBanner = null;
       } else {
         // Re-sync actual backend state once so UI never tears if timeout raced startup.
-        await _pollState();
+        await _pollState(force: true);
+        if (_inactive || epoch != _transportEpoch) return false;
         if (receiverRunning && receiverError == null) {
           activeDeviceLabel = '${receiverProtocol.toUpperCase()} Receiver';
           statusBanner = null;
@@ -749,23 +907,28 @@ class AwcController extends ChangeNotifier {
       }
       return ok || receiverRunning;
     } finally {
-      receiverStarting = false;
-      notifyListeners();
+      if (opEpoch == _receiverOpEpoch) {
+        receiverStarting = false;
+      }
+      _notifySafe();
     }
   }
 
   Future<void> stopReceiver() async {
-    if (receiverStopping || receiverStarting) return;
+    if (_inactive || receiverStopping || receiverStarting) return;
+    final epoch = _beginTransportTransition();
+    final opEpoch = ++_receiverOpEpoch;
     receiverStopping = true;
     receiverError = null;
     statusBanner = null;
-    notifyListeners();
+    _notifySafe();
     try {
       final res = await _post(
         '/api/receiver/stop',
         {},
         timeout: const Duration(seconds: 4),
       );
+      if (_inactive || epoch != _transportEpoch) return;
       final rec = res?['receiver'] as Map<String, dynamic>?;
       if (rec != null) _applyReceiverSnapshot(rec);
       receiverRunning = false;
@@ -773,17 +936,22 @@ class AwcController extends ChangeNotifier {
       adbReverseActive = false;
       adbReverseDeviceId = null;
     } finally {
-      receiverStopping = false;
-      notifyListeners();
+      if (opEpoch == _receiverOpEpoch) {
+        receiverStopping = false;
+      }
+      _notifySafe();
     }
   }
 
   Future<bool> enableAdbReverse(AdbDevice dev) async {
+    if (_inactive) return false;
+    final epoch = _transportEpoch;
     final port = activeReceiverPort;
     final res = await _post('/api/adb/reverse', {
       'device_id': dev.id,
       'ports': [port],
     }, timeout: const Duration(seconds: 8));
+    if (_inactive || epoch != _transportEpoch) return false;
     final ok = (res?['ok'] as bool?) ?? false;
     if (ok) {
       adbReverseActive = true;
@@ -792,23 +960,29 @@ class AwcController extends ChangeNotifier {
     } else {
       statusBanner = (res?['error'] as String?) ?? 'ADB reverse failed';
     }
-    notifyListeners();
+    _notifySafe();
     return ok;
   }
 
   Future<void> clearAdbReverse() async {
+    if (_inactive) return;
+    final epoch = _transportEpoch;
     await _post('/api/adb/reverse/clear', {
       'device_id': adbReverseDeviceId ?? '',
     });
+    if (_inactive || epoch != _transportEpoch) return;
     adbReverseActive = false;
     adbReverseDeviceId = null;
-    notifyListeners();
+    _notifySafe();
   }
 
   Future<void> refreshAdbDevices() async {
+    if (_inactive) return;
+    final gen = ++_adbRefreshGen;
     isLoadingAdb = true;
-    notifyListeners();
+    _notifySafe();
     final res = await _getRaw('/api/adb/devices');
+    if (_inactive || gen != _adbRefreshGen) return;
     if (res is List) {
       adbDevices = res
           .whereType<Map<String, dynamic>>()
@@ -819,7 +993,7 @@ class AwcController extends ChangeNotifier {
           .toList();
     }
     isLoadingAdb = false;
-    notifyListeners();
+    _notifySafe();
   }
 
   List<int> _computeAdbForwardPorts() {
@@ -838,17 +1012,21 @@ class AwcController extends ChangeNotifier {
   }
 
   Future<bool> connectAdbDevice(AdbDevice dev) async {
+    if (_inactive) return false;
+    final epoch = _beginTransportTransition();
     connectionError = null;
+    activeDeviceKey = 'adb:${dev.id}';
     statusBanner = 'ADB: ${dev.model}...';
     if (protocol == 'rtsp' && streamPort == 8080) {
       streamPort = 8554;
     }
-    notifyListeners();
+    _notifySafe();
     final res = await _post('/api/adb/connect', {
       'device_id': dev.id,
       'device_model': dev.model,
       'ports': _computeAdbForwardPorts(),
     }, timeout: const Duration(seconds: 10));
+    if (_inactive || epoch != _transportEpoch) return false;
     final ok = (res?['ok'] as bool?) ?? false;
     if (ok) {
       hostIp = '127.0.0.1';
@@ -856,23 +1034,28 @@ class AwcController extends ChangeNotifier {
       _manualInputSourceOverride = false;
       activeDeviceLabel = '${dev.model} (USB)';
       statusBanner = null;
-      await startStream();
+      await _startStreamInternal(expectedEpoch: epoch, allowPreempt: true);
     } else {
       connectionError = (res?['error'] as String?) ?? 'ADB 端口转发失败，请检查手机 USB 调试授权';
       statusBanner = connectionError;
     }
-    notifyListeners();
-    return ok;
+    if (!_inactive && epoch == _transportEpoch) {
+      _notifySafe();
+    }
+    return ok && !_inactive && epoch == _transportEpoch;
   }
 
   Future<void> scanWifiDevices() async {
+    if (_inactive) return;
+    final gen = ++_wifiScanGen;
     isScanningWifi = true;
-    notifyListeners();
+    _notifySafe();
     final res = await _post(
       '/api/discover',
       {'request_id': DateTime.now().millisecondsSinceEpoch},
       timeout: const Duration(seconds: 15),
     );
+    if (_inactive || gen != _wifiScanGen) return;
     final list = res?['devices'];
     if (list is List) {
       wifiDevices = list
@@ -896,10 +1079,12 @@ class AwcController extends ChangeNotifier {
           .toList();
     }
     isScanningWifi = false;
-    notifyListeners();
+    _notifySafe();
   }
 
   Future<void> connectWifiDevice(WifiDevice dev) async {
+    if (_inactive) return;
+    final epoch = _beginTransportTransition();
     connectionError = null;
     activeDeviceKey = 'wifi:${dev.ip}:${dev.port}';
     hostIp = dev.ip;
@@ -915,29 +1100,35 @@ class AwcController extends ChangeNotifier {
       // Guard against legacy 8080 control port being mistaken for RTSP stream port
       streamPort = (dev.port > 0 && dev.port != 8080) ? dev.port : 8554;
     }
-    notifyListeners();
-    await startStream();
+    _notifySafe();
+    await _startStreamInternal(expectedEpoch: epoch, allowPreempt: true);
   }
 
   void setProtocol(String value) {
-    if (protocol != value) {
-      protocol = value;
-      if (value == 'mjpeg' && streamPort == 8554) {
-        streamPort = 8080;
-      } else if (value == 'rtsp' && streamPort == 8080) {
-        streamPort = 8554;
-      }
+    if (_inactive || protocol == value) return;
+    protocol = value;
+    if (value == 'mjpeg' && streamPort == 8554) {
+      streamPort = 8080;
+    } else if (value == 'rtsp' && streamPort == 8080) {
+      streamPort = 8554;
     }
-    notifyListeners();
+    _notifySafe();
   }
 
-  Future<void> startStream() async {
-    if (isConnecting || isStopping) return;
+  Future<void> startStream() => _startStreamInternal();
+
+  Future<void> _startStreamInternal({
+    int? expectedEpoch,
+    bool allowPreempt = false,
+  }) async {
+    if (_inactive) return;
+    if (!allowPreempt && (isConnecting || isStopping)) return;
+    final epoch = expectedEpoch ?? _beginTransportTransition();
     final ip = hostIp.trim();
     if (ip.isEmpty) {
       connectionError = '请先填写手机 IP 地址或选择设备';
       statusBanner = connectionError;
-      notifyListeners();
+      _notifySafe();
       return;
     }
     connectionError = null;
@@ -964,9 +1155,11 @@ class AwcController extends ChangeNotifier {
     nativePreviewFrameSeq = 0;
     cameraControlAvailable = false;
     statusBanner = '正在连接 $url ...';
-    notifyListeners();
+    _notifySafe();
 
     await _post('/api/sender/preview_enabled', {'enabled': previewEnabled});
+    if (_inactive || epoch != _transportEpoch) return;
+
     final res = await _post(
       '/api/sender/start',
       {
@@ -982,6 +1175,8 @@ class AwcController extends ChangeNotifier {
       },
       timeout: const Duration(seconds: 6),
     );
+    if (_inactive || epoch != _transportEpoch) return;
+
     final ok = (res?['ok'] as bool?) ?? false;
     if (!ok) {
       final detail = (res?['detail'] as String?)?.trim();
@@ -995,16 +1190,18 @@ class AwcController extends ChangeNotifier {
       streamRunning = false;
       connectionError = '启动拉流失败 ($url)：$reason';
       statusBanner = connectionError;
-      notifyListeners();
+      _notifySafe();
       return;
     }
     sessionId = (res?['session_id'] as num?)?.toInt() ?? sessionId;
-    await _pollState();
+    await _pollState(force: true);
+    if (_inactive || epoch != _transportEpoch) return;
     unawaited(_syncPhoneFeatures(syncSettings: true));
   }
 
   Future<void> stopStream() async {
-    if (isStopping) return;
+    if (_inactive || isStopping) return;
+    final epoch = _beginTransportTransition();
     sessionState = 'stopping';
     streamStopping = true;
     streamWidth = 0;
@@ -1016,14 +1213,15 @@ class AwcController extends ChangeNotifier {
     cameraControlAvailable = false;
     connectionError = null;
     statusBanner = null;
-    notifyListeners();
+    _notifySafe();
 
     await _post('/api/sender/stop', {}, timeout: const Duration(seconds: 4));
+    if (_inactive || epoch != _transportEpoch) return;
     sessionState = 'idle';
     streamRunning = false;
     streamStopping = false;
-    await _pollState();
-    notifyListeners();
+    _notifySafe();
+    await _pollState(force: true);
   }
 
   Future<void> toggleStream() async {
@@ -1037,6 +1235,7 @@ class AwcController extends ChangeNotifier {
 
   // Virtual camera controls
   Future<void> setVirtualCamEnabled(bool on) async {
+    if (_inactive) return;
     await _post('/api/cam/init', {
       'on': on,
       'width': camWidth,
@@ -1044,9 +1243,11 @@ class AwcController extends ChangeNotifier {
       'rotation': camRotation,
       'fps': targetFps > 0 ? targetFps.toDouble() : 60.0,
     });
+    if (_inactive) return;
     await _post('/api/cam/active', {'active': on});
+    if (_inactive) return;
     camActive = on;
-    await _pollState();
+    await _pollState(force: true);
   }
 
   Future<void> updateVirtualCamConfig({
@@ -1054,61 +1255,83 @@ class AwcController extends ChangeNotifier {
     int? height,
     int? rotation,
   }) async {
+    if (_inactive) return;
     if (width != null) camWidth = width;
     if (height != null) camHeight = height;
     if (rotation != null) camRotation = rotation;
-    notifyListeners();
+    _notifySafe();
     if (camRunning) {
       await setVirtualCamEnabled(true);
     }
   }
 
   Future<void> setTargetFps(int fps) async {
+    if (_inactive) return;
     targetFps = fps;
-    notifyListeners();
+    _notifySafe();
     await _post('/api/sender/target_fps', {'fps': fps});
   }
 
   Future<void> setDecoderMode(String mode) async {
+    if (_inactive) return;
     decoderPref = mode;
-    notifyListeners();
+    _notifySafe();
     await _post('/api/sender/decoder', {'mode': mode});
   }
 
   Future<void> setLowLatency(bool enabled) async {
+    if (_inactive) return;
     lowLatencyMode = enabled;
-    notifyListeners();
+    _notifySafe();
     await _post('/api/sender/low_latency', {'enabled': enabled});
   }
 
   Future<void> setRtspTransport(String mode) async {
+    if (_inactive) return;
     rtspTransport = mode;
-    notifyListeners();
+    _notifySafe();
     await _post('/api/sender/rtsp_transport', {'mode': mode});
   }
 
   Future<void> setFlip({bool? h, bool? v}) async {
+    if (_inactive) return;
     if (h != null) flipH = h;
     if (v != null) flipV = v;
-    notifyListeners();
+    _notifySafe();
     await _post('/api/flip', {'horizontal': flipH, 'vertical': flipV});
   }
 
   Future<void> setPreviewEnabled(bool enabled) async {
+    if (_inactive) return;
     previewEnabled = enabled;
-    notifyListeners();
+    _notifySafe();
     await _post('/api/sender/preview_enabled', {'enabled': enabled});
   }
 
   // Phone HTTP camera controls (controlPort, default 8080)
   // Matches Android `VideoStreamServer.kt`: GET /features, GET /settings, POST /settings.
   Future<void> _syncPhoneFeatures({bool syncSettings = false}) async {
+    if (_inactive || !streamRunning) return;
+    final gen = ++_featureSyncGen;
+    final epoch = _transportEpoch;
+    final targetHost = hostIp;
+    final targetPort = controlPort;
     final authHeaders = buildPhoneAuthHeaders();
+
+    bool isStale() =>
+        _inactive ||
+        gen != _featureSyncGen ||
+        epoch != _transportEpoch ||
+        !streamRunning ||
+        hostIp != targetHost ||
+        controlPort != targetPort;
+
     try {
       final r = await _http
-          .get(Uri.parse('http://$hostIp:$controlPort/features'),
+          .get(Uri.parse('http://$targetHost:$targetPort/features'),
               headers: authHeaders)
           .timeout(const Duration(seconds: 2));
+      if (isStale()) return;
       if (r.statusCode == 200) {
         final m = jsonDecode(r.body) as Map<String, dynamic>;
         final prevSource = inputSource;
@@ -1123,45 +1346,53 @@ class AwcController extends ChangeNotifier {
         final resolvedSrc = rawSrc == 'screen' ? 'screen' : 'camera';
         final prevCtl = cameraControlAvailable;
         phoneAuthRequired = (m['auth_required'] as bool?) ?? false;
-        inputSource = resolvedSrc;
-        cameraControlAvailable = resolvedSrc != 'screen';
-        if (syncSettings || prevSource != inputSource || prevCtl != cameraControlAvailable) {
-          notifyListeners();
+        if (!_manualInputSourceOverride) {
+          inputSource = resolvedSrc;
+        }
+        cameraControlAvailable = inputSource != 'screen';
+        if (syncSettings ||
+            prevSource != inputSource ||
+            prevCtl != cameraControlAvailable) {
+          _notifySafe();
         }
       }
     } catch (e) {
+      if (isStale()) return;
       if (cameraControlAvailable) {
         cameraControlAvailable = false;
-        notifyListeners();
+        _notifySafe();
       }
-      debugPrint('[control] GET /features ($hostIp:$controlPort) failed: $e');
+      debugPrint('[control] GET /features ($targetHost:$targetPort) failed: $e');
     }
-    if (syncSettings) {
+    if (syncSettings && !isStale()) {
       try {
         final sr = await _http
-            .get(Uri.parse('http://$hostIp:$controlPort/settings'),
+            .get(Uri.parse('http://$targetHost:$targetPort/settings'),
                 headers: authHeaders)
             .timeout(const Duration(seconds: 2));
+        if (isStale()) return;
         if (sr.statusCode == 200) {
           final sm = jsonDecode(sr.body) as Map<String, dynamic>;
           zoom = ((sm['zoom'] as num?) ?? zoom).toDouble().clamp(zoomMin, zoomMax);
           flashOn = (sm['flash'] as bool?) ?? flashOn;
           exposure = ((sm['exposure_index'] as num?) ?? exposure).toDouble();
           manualFocus = ((sm['focus_mode'] as num?) ?? 0).toInt() == 1;
-          notifyListeners();
+          _notifySafe();
         } else if (sr.statusCode == 401) {
           cameraControlAvailable = false;
           phoneAuthRequired = true;
           statusBanner = '手机端已启用鉴权，请在连接设置中填写匹配的用户名和密码';
-          notifyListeners();
+          _notifySafe();
         }
       } catch (e) {
-        debugPrint('[control] GET /settings ($hostIp:$controlPort) failed: $e');
+        debugPrint('[control] GET /settings ($targetHost:$targetPort) failed: $e');
       }
     }
   }
 
   Future<bool> sendPhoneSettings(Map<String, dynamic> body) async {
+    if (_inactive) return false;
+    final epoch = _transportEpoch;
     final uri = Uri.parse('http://$hostIp:$controlPort/settings');
     try {
       final r = await _http
@@ -1171,13 +1402,14 @@ class AwcController extends ChangeNotifier {
             body: jsonEncode(body),
           )
           .timeout(const Duration(seconds: 3));
+      if (_inactive || epoch != _transportEpoch) return false;
       if (r.statusCode >= 200 && r.statusCode < 300) {
         return true;
       }
       if (r.statusCode == 401) {
         phoneAuthRequired = true;
         statusBanner = '手机端鉴权失败 (HTTP 401)，请检查用户名和密码';
-        notifyListeners();
+        _notifySafe();
       }
       debugPrint('[control] POST $uri -> HTTP ${r.statusCode}');
       return false;
@@ -1188,25 +1420,31 @@ class AwcController extends ChangeNotifier {
   }
 
   Future<void> switchPhoneCamera() async {
+    if (_inactive) return;
+    final epoch = _transportEpoch;
     final ok = await sendPhoneSettings({'switchCamera': true});
-    if (ok) {
+    if (ok && !_inactive && epoch == _transportEpoch) {
       // Refresh zoom/flash/exposure limits for the newly selected lens.
-      Future.delayed(
-        const Duration(milliseconds: 500),
-        () => unawaited(_syncPhoneFeatures(syncSettings: true)),
-      );
+      _cameraSwitchSyncTimer?.cancel();
+      _cameraSwitchSyncTimer = Timer(const Duration(milliseconds: 500), () {
+        if (!_inactive && epoch == _transportEpoch && streamRunning) {
+          unawaited(_syncPhoneFeatures(syncSettings: true));
+        }
+      });
     }
   }
 
   Future<void> toggleFlash() async {
+    if (_inactive) return;
     flashOn = !flashOn;
-    notifyListeners();
+    _notifySafe();
     await sendPhoneSettings({'flash': flashOn});
   }
 
   Future<void> toggleManualFocus() async {
+    if (_inactive) return;
     manualFocus = !manualFocus;
-    notifyListeners();
+    _notifySafe();
     await sendPhoneSettings({
       'focus_mode': manualFocus ? 1 : 0,
       'autofocus': !manualFocus,
@@ -1214,20 +1452,23 @@ class AwcController extends ChangeNotifier {
   }
 
   Future<void> setZoom(double z) async {
+    if (_inactive) return;
     zoom = z.clamp(zoomMin, zoomMax);
-    notifyListeners();
+    _notifySafe();
     await sendPhoneSettings({'zoom': zoom});
   }
 
   Future<void> setExposure(double ev) async {
+    if (_inactive) return;
     exposure = ev;
-    notifyListeners();
+    _notifySafe();
     await sendPhoneSettings({'exposure_index': ev.round()});
   }
 
   Future<void> setFocusDistance(double d) async {
+    if (_inactive) return;
     focusDistance = d.clamp(0.0, 1.0);
-    notifyListeners();
+    _notifySafe();
     // Android VideoStreamServer expects 1..1000 range for focus_distance
     await sendPhoneSettings({
       'focus_mode': 1,
@@ -1237,7 +1478,10 @@ class AwcController extends ChangeNotifier {
 
   // Audio controls
   Future<void> refreshAudioDevices() async {
+    if (_inactive) return;
+    final gen = ++_audioRefreshGen;
     final res = await _getRaw('/api/audio/devices');
+    if (_inactive || gen != _audioRefreshGen) return;
     if (res is List) {
       audioDevices = res
           .whereType<Map<String, dynamic>>()
@@ -1246,66 +1490,76 @@ class AwcController extends ChangeNotifier {
                 isDefault: (e['is_default'] as bool?) ?? false,
               ))
           .toList();
-      notifyListeners();
+      _notifySafe();
     }
   }
 
   Future<void> setAudioEnabled(bool enabled) async {
+    if (_inactive) return;
     audioEnabled = enabled;
-    notifyListeners();
+    _notifySafe();
     await _post('/api/audio/enabled', {'enabled': enabled});
   }
 
   Future<void> setAudioDevice(String? name) async {
+    if (_inactive) return;
     selectedAudioDevice = name;
-    notifyListeners();
+    _notifySafe();
     await _post('/api/audio/device', {'device_name': name});
   }
 
   Future<void> setAudioMuted(bool muted) async {
+    if (_inactive) return;
     audioMuted = muted;
-    notifyListeners();
+    _notifySafe();
     await _post('/api/audio/muted', {'muted': muted});
   }
 
   Future<void> setAudioVolume(double vol) async {
+    if (_inactive) return;
     audioVolume = vol;
-    notifyListeners();
+    _notifySafe();
     await _post('/api/audio/volume', {'volume': vol});
   }
 
   Future<void> setAutoLipSync(bool enabled) async {
+    if (_inactive) return;
     autoLipSync = enabled;
-    notifyListeners();
+    _notifySafe();
     await _post('/api/audio/lip_sync', {'enabled': enabled});
   }
 
   Future<void> setAudioDelayMs(int ms) async {
+    if (_inactive) return;
     audioDelayMs = ms;
-    notifyListeners();
+    _notifySafe();
     await _post('/api/audio/delay', {'delay_ms': ms});
   }
 
   Future<void> setAudioTargetBufferMs(double ms) async {
+    if (_inactive) return;
     audioTargetBufferMs = ms.clamp(10.0, 600.0);
-    notifyListeners();
+    _notifySafe();
     await _post('/api/audio/target_buffer', {'target_ms': audioTargetBufferMs});
   }
 
   Future<void> setCamBackendMode(String mode) async {
+    if (_inactive) return;
     camBackendMode = mode;
-    notifyListeners();
+    _notifySafe();
     final res = await _post('/api/cam/backend', {'mode': mode});
+    if (_inactive) return;
     final cam = res?['cam'] as Map<String, dynamic>?;
     if (cam != null) {
       camBackend = (cam['backend'] as String?) ?? camBackend;
       camBackendMode = (cam['backend_mode'] as String?) ?? camBackendMode;
       win11MfSupported = (cam['win11_mf_supported'] as bool?) ?? win11MfSupported;
-      notifyListeners();
+      _notifySafe();
     }
   }
 
   Future<String> registerDriver() async {
+    if (_inactive) return 'Disposed';
     final res = await _post('/api/driver/register', {});
     if ((res?['ok'] as bool?) == true) {
       return 'OK';
@@ -1314,11 +1568,44 @@ class AwcController extends ChangeNotifier {
   }
 
   Future<void> shutdown() async {
-    _pollTimer?.cancel();
+    if (_shuttingDown || _disposed) return;
+    _shuttingDown = true;
+    _transportEpoch++;
+    _pollGeneration++;
+    _nativePreviewEpoch++;
+    _cancelTimers();
     await detachNativePreview();
-    await _post('/api/shutdown', {}, timeout: const Duration(milliseconds: 500));
+    if (backendReady && _port != null) {
+      await _post(
+        '/api/shutdown',
+        {},
+        timeout: const Duration(milliseconds: 500),
+        allowDuringShutdown: true,
+      );
+    }
+    _cancelProcessSubscriptions();
     _coreProcess?.kill();
+    _coreProcess = null;
+    dispose();
+  }
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _shuttingDown = true;
+    _transportEpoch++;
+    _pollGeneration++;
+    _nativePreviewEpoch++;
+    _cancelTimers();
+    _cancelProcessSubscriptions();
+    _coreProcess?.kill();
+    _coreProcess = null;
     _http.close();
-    telemetryTick.dispose();
+    if (!_telemetryDisposed) {
+      _telemetryDisposed = true;
+      telemetryTick.dispose();
+    }
+    super.dispose();
   }
 }

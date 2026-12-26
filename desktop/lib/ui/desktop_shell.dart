@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
@@ -40,6 +41,7 @@ class _DesktopShellState extends State<DesktopShell> {
   bool _sidebarExpanded = true;
   late final MiuixLayerBackdrop _backdrop;
   final GlobalKey _rootShotKey = GlobalKey();
+  Timer? _screenshotTimer;
 
   @override
   void initState() {
@@ -47,11 +49,15 @@ class _DesktopShellState extends State<DesktopShell> {
     _selectedIndex = widget.initialTab.clamp(0, 4);
     _backdrop = MiuixLayerBackdrop();
     if (widget.screenshotPath != null) {
-      Future.delayed(const Duration(milliseconds: 1600), _captureAndExit);
+      _screenshotTimer = Timer(
+        const Duration(milliseconds: 1600),
+        _captureAndExit,
+      );
     }
   }
 
   Future<void> _captureAndExit() async {
+    if (!mounted) return;
     try {
       final boundary = _rootShotKey.currentContext?.findRenderObject()
           as RenderRepaintBoundary?;
@@ -65,12 +71,14 @@ class _DesktopShellState extends State<DesktopShell> {
         }
       }
     } catch (_) {}
+    if (!mounted) return;
     await widget.controller.shutdown();
     await WindowBridge.close();
   }
 
   @override
   void dispose() {
+    _screenshotTimer?.cancel();
     _backdrop.dispose();
     super.dispose();
   }

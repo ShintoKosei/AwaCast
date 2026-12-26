@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../core/app_settings.dart';
@@ -34,6 +35,7 @@ class _DevicesPageState extends State<DevicesPage> {
   late final TextEditingController _recSrtPassCtrl;
   late final TextEditingController _recUserCtrl;
   late final TextEditingController _recPassCtrl;
+  Timer? _copiedResetTimer;
   String? _copiedTag;
 
   static const _receiverProtocols = [
@@ -64,6 +66,7 @@ class _DevicesPageState extends State<DevicesPage> {
 
   @override
   void dispose() {
+    _copiedResetTimer?.cancel();
     _ipCtrl.dispose();
     _portCtrl.dispose();
     _audioPortCtrl.dispose();
@@ -81,7 +84,8 @@ class _DevicesPageState extends State<DevicesPage> {
     await Clipboard.setData(ClipboardData(text: text));
     if (!mounted) return;
     setState(() => _copiedTag = tag);
-    Future.delayed(const Duration(seconds: 2), () {
+    _copiedResetTimer?.cancel();
+    _copiedResetTimer = Timer(const Duration(seconds: 2), () {
       if (mounted && _copiedTag == tag) {
         setState(() => _copiedTag = null);
       }
@@ -267,11 +271,7 @@ class _DevicesPageState extends State<DevicesPage> {
                         ),
                       ),
                       InteractiveSurface(
-                        onTap: () {
-                          ctrl.connectionError = null;
-                          ctrl.statusBanner = null;
-                          setState(() {});
-                        },
+                        onTap: ctrl.clearConnectionError,
                         borderRadius: BorderRadius.circular(8),
                         padding: const EdgeInsets.all(4),
                         child: AppIcon(AppIcons.close(settings),
@@ -1111,6 +1111,7 @@ class _DevicesPageState extends State<DevicesPage> {
                           if (ctrl.adbDevices.isEmpty) {
                             await ctrl.refreshAdbDevices();
                           }
+                          if (!mounted || ctrl.isDisposed) return;
                           if (ctrl.adbDevices.isNotEmpty) {
                             await ctrl.enableAdbReverse(ctrl.adbDevices.first);
                           }
