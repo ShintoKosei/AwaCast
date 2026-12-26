@@ -6,7 +6,7 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Default steady-state audio buffer depth (55 ms nominal for Wi-Fi jitter).
 const DEFAULT_TARGET_BUFFER_MS: f32 = 55.0;
@@ -41,6 +41,11 @@ static STATS_AV_SYNC_MS_BITS: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
 static STATS_DRIFT_PPM_BITS: AtomicU32 = AtomicU32::new(0);
 static STATS_UNDERRUNS: AtomicU64 = AtomicU64::new(0);
 static STATS_OVERRUNS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Serialize, Clone)]
 pub struct AudioDeviceInfo {
@@ -105,7 +110,7 @@ pub fn set_audio_device(device_name: Option<String>) {
     let normalized = device_name
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let mut guard = SELECTED_DEVICE_NAME.lock().unwrap();
+    let mut guard = lock_unpoison(&SELECTED_DEVICE_NAME);
     if *guard != normalized {
         *guard = normalized;
         DEVICE_GENERATION.fetch_add(1, Ordering::AcqRel);
@@ -160,11 +165,12 @@ pub fn audio_target_buffer_ms() -> f32 {
 
 pub fn audio_stats() -> AudioStats {
     let av_sync = f32::from_bits(STATS_AV_SYNC_MS_BITS.load(Ordering::Acquire));
+    let device_name = lock_unpoison(&STATS_DEVICE_NAME).clone();
     AudioStats {
         active: STATS_ACTIVE.load(Ordering::Acquire),
         enabled: AUDIO_ENABLED.load(Ordering::Acquire),
         muted: AUDIO_MUTED.load(Ordering::Acquire),
-        device_name: STATS_DEVICE_NAME.lock().unwrap().clone(),
+        device_name,
         sample_rate: STATS_SAMPLE_RATE.load(Ordering::Acquire),
         channels: STATS_CHANNELS.load(Ordering::Acquire) as u16,
         buffer_ms: f32::from_bits(STATS_BUFFER_MS_BITS.load(Ordering::Acquire)),
@@ -203,6 +209,238 @@ struct CallbackState {
     hw_latency_ms_bits: AtomicU32,
 }
 
+#[inline(always)]
+fn read_frame_from_ring_slices(s0: &[f32], s1: &[f32], offset: usize, dst: &mut [f32]) {
+    let n = dst.len();
+    let s0_len = s0.len();
+    if offset + n <= s0_len {
+        dst.copy_from_slice(&s0[offset..offset + n]);
+    } else if offset >= s0_len {
+        let off1 = offset - s0_len;
+        dst.copy_from_slice(&s1[off1..off1 + n]);
+    } else {
+        let first_part = s0_len - offset;
+        dst[..first_part].copy_from_slice(&s0[offset..]);
+        dst[first_part..].copy_from_slice(&s1[..n - first_part]);
+    }
+}
+
+struct RenderOutcome {
+    buffer_ms: f32,
+    target_ms: f32,
+    drift_ppm: f32,
+    underran: bool,
+}
+
+/// Real-time lock-free, zero-allocation resampling & drift-correction engine.
+///
+/// Consumes ring buffer memory via a single `as_slices()` snapshot and a single
+/// `skip()` advance per callback (1 Acquire + 1 Release atomic op per callback
+/// instead of 2 per sample).
+struct AudioResampleEngine {
+    sample_rate: u32,
+    channels: usize,
+    smoothed_fill_frames: f32,
+    frac_pos: f64,
+    prev_frame: Vec<f32>,
+    curr_frame: Vec<f32>,
+    buffering: bool,
+    muted_ramp: f32,
+}
+
+impl AudioResampleEngine {
+    fn new(sample_rate: u32, channels: usize, initial_target_frames: u32) -> Self {
+        Self {
+            sample_rate,
+            channels,
+            smoothed_fill_frames: initial_target_frames as f32,
+            frac_pos: 0.0,
+            prev_frame: vec![0.0_f32; channels],
+            curr_frame: vec![0.0_f32; channels],
+            buffering: true,
+            muted_ramp: 0.0,
+        }
+    }
+
+    fn render<C: Consumer<Item = f32>>(
+        &mut self,
+        consumer: &mut C,
+        out_samples: &mut [f32],
+        target_frames: f32,
+        target_gain: f32,
+    ) -> RenderOutcome {
+        let channels = self.channels;
+        if channels == 0 || self.sample_rate == 0 || out_samples.is_empty() {
+            out_samples.fill(0.0);
+            return RenderOutcome {
+                buffer_ms: 0.0,
+                target_ms: 0.0,
+                drift_ppm: 0.0,
+                underran: false,
+            };
+        }
+
+        let out_frames = out_samples.len() / channels;
+        let (s0, s1) = consumer.as_slices();
+        let total_avail = s0.len() + s1.len();
+        let avail_frames = total_avail / channels;
+        let inv_sr_ms = 1000.0 / (self.sample_rate as f32);
+        let buffer_ms = (avail_frames as f32) * inv_sr_ms;
+        let target_ms = target_frames * inv_sr_ms;
+
+        let mut cursor = 0usize;
+
+        if self.buffering {
+            let min_start = (target_frames as usize).max(out_frames + 2);
+            if avail_frames < min_start {
+                out_samples.fill(0.0);
+                self.muted_ramp = 0.0;
+                return RenderOutcome {
+                    buffer_ms,
+                    target_ms,
+                    drift_ppm: 0.0,
+                    underran: false,
+                };
+            }
+            if total_avail >= channels {
+                read_frame_from_ring_slices(s0, s1, cursor, &mut self.prev_frame);
+                cursor += channels;
+            } else {
+                self.prev_frame.fill(0.0);
+            }
+            if total_avail - cursor >= channels {
+                read_frame_from_ring_slices(s0, s1, cursor, &mut self.curr_frame);
+                cursor += channels;
+            } else {
+                self.curr_frame.fill(0.0);
+            }
+            self.frac_pos = 0.0;
+            self.smoothed_fill_frames = avail_frames as f32;
+            self.buffering = false;
+        }
+
+        self.smoothed_fill_frames = self.smoothed_fill_frames * 0.985 + (avail_frames as f32) * 0.015;
+        let error_frames = self.smoothed_fill_frames - target_frames;
+        let deadband_ms = (target_ms * 0.15).clamp(2.0, 10.0);
+        let deadband_frames = (self.sample_rate as f32) * (deadband_ms / 1000.0);
+
+        let max_adj = if error_frames.abs() > (self.sample_rate as f32) * 0.04 {
+            0.02
+        } else {
+            0.005
+        };
+        let rate_step: f64 = if error_frames.abs() <= deadband_frames {
+            1.0
+        } else {
+            let adj = (error_frames / (self.sample_rate as f32 * 0.8)).clamp(-max_adj, max_adj);
+            1.0 + adj as f64
+        };
+        let drift_ppm = ((rate_step - 1.0) * 1_000_000.0) as f32;
+
+        let mut underran = false;
+
+        if channels == 2 {
+            // Register-resident stereo fast path (99% of WASAPI devices).
+            let mut p0 = self.prev_frame[0];
+            let mut p1 = self.prev_frame[1];
+            let mut c0 = self.curr_frame[0];
+            let mut c1 = self.curr_frame[1];
+            let mut frac = self.frac_pos;
+            let mut ramp = self.muted_ramp;
+            let s0_len = s0.len();
+
+            for dst_pair in out_samples[..out_frames * 2].as_chunks_mut::<2>().0 {
+                ramp += (target_gain - ramp) * 0.01;
+
+                while frac >= 1.0 {
+                    if total_avail - cursor >= 2 {
+                        p0 = c0;
+                        p1 = c1;
+                        if cursor + 2 <= s0_len {
+                            c0 = s0[cursor];
+                            c1 = s0[cursor + 1];
+                        } else if cursor >= s0_len {
+                            let o = cursor - s0_len;
+                            c0 = s1[o];
+                            c1 = s1[o + 1];
+                        } else {
+                            c0 = s0[cursor];
+                            c1 = s1[0];
+                        }
+                        cursor += 2;
+                        frac -= 1.0;
+                    } else {
+                        underran = true;
+                        p0 *= 0.9;
+                        p1 *= 0.9;
+                        c0 = 0.0;
+                        c1 = 0.0;
+                        frac = 0.0;
+                        break;
+                    }
+                }
+
+                let t = frac as f32;
+                dst_pair[0] = ((p0 + (c0 - p0) * t) * ramp).clamp(-1.0, 1.0);
+                dst_pair[1] = ((p1 + (c1 - p1) * t) * ramp).clamp(-1.0, 1.0);
+                frac += rate_step;
+            }
+
+            self.prev_frame[0] = p0;
+            self.prev_frame[1] = p1;
+            self.curr_frame[0] = c0;
+            self.curr_frame[1] = c1;
+            self.frac_pos = frac;
+            self.muted_ramp = ramp;
+        } else {
+            for f in 0..out_frames {
+                self.muted_ramp += (target_gain - self.muted_ramp) * 0.01;
+
+                while self.frac_pos >= 1.0 {
+                    if total_avail - cursor >= channels {
+                        self.prev_frame.copy_from_slice(&self.curr_frame);
+                        read_frame_from_ring_slices(s0, s1, cursor, &mut self.curr_frame);
+                        cursor += channels;
+                        self.frac_pos -= 1.0;
+                    } else {
+                        underran = true;
+                        for ch in 0..channels {
+                            self.prev_frame[ch] *= 0.9;
+                            self.curr_frame[ch] = 0.0;
+                        }
+                        self.frac_pos = 0.0;
+                        break;
+                    }
+                }
+
+                let t = self.frac_pos as f32;
+                let base = f * channels;
+                for ch in 0..channels {
+                    let sample =
+                        self.prev_frame[ch] + (self.curr_frame[ch] - self.prev_frame[ch]) * t;
+                    out_samples[base + ch] = (sample * self.muted_ramp).clamp(-1.0, 1.0);
+                }
+                self.frac_pos += rate_step;
+            }
+        }
+
+        if cursor > 0 {
+            consumer.skip(cursor);
+        }
+
+        if underran {
+            self.buffering = true;
+        }
+
+        RenderOutcome {
+            buffer_ms,
+            target_ms,
+            drift_ppm,
+            underran,
+        }
+    }
+}
+
 /// Active WASAPI playback session backed by a lock-free SPSC ring buffer.
 pub struct AudioPlayer {
     _stream: cpal::Stream,
@@ -214,6 +452,8 @@ pub struct AudioPlayer {
     cb_state: Arc<CallbackState>,
     /// Smoothed A/V PTS delta (audio_pts - video_pts) in ms.
     smoothed_av_delta_ms: Option<f32>,
+    /// Reusable conversion buffer for unaligned raw native-endian f32 byte slices.
+    byte_decode_scratch: Vec<f32>,
 }
 
 impl AudioPlayer {
@@ -222,7 +462,7 @@ impl AudioPlayer {
     pub fn open() -> Result<Self, String> {
         let generation = device_generation();
         let host = cpal::default_host();
-        let wanted_name = SELECTED_DEVICE_NAME.lock().unwrap().clone();
+        let wanted_name = lock_unpoison(&SELECTED_DEVICE_NAME).clone();
 
         let device = if let Some(ref wanted) = wanted_name {
             host.output_devices()
@@ -247,6 +487,11 @@ impl AudioPlayer {
 
         let sample_rate = supported.sample_rate();
         let channels = supported.channels() as usize;
+        if sample_rate == 0 || channels == 0 {
+            return Err(format!(
+                "invalid output config for '{device_name}' ({sample_rate} Hz, {channels} ch)"
+            ));
+        }
         let sample_format = supported.sample_format();
         let requested_fixed_frames = match supported.buffer_size() {
             cpal::SupportedBufferSize::Range { min, max } => {
@@ -272,7 +517,7 @@ impl AudioPlayer {
         let (stream, producer, active_buffer_mode) = if let Some(fixed_frames) =
             requested_fixed_frames
         {
-            let mut fixed_cfg = base_config.clone();
+            let mut fixed_cfg = base_config;
             fixed_cfg.buffer_size = cpal::BufferSize::Fixed(fixed_frames);
             match Self::build_stream_with_config(
                 &device,
@@ -321,7 +566,7 @@ impl AudioPlayer {
             .map_err(|e| format!("failed to start WASAPI output stream on '{device_name}': {e}"))?;
 
         STATS_ACTIVE.store(true, Ordering::Release);
-        *STATS_DEVICE_NAME.lock().unwrap() = device_name.clone();
+        *lock_unpoison(&STATS_DEVICE_NAME) = device_name.clone();
         STATS_SAMPLE_RATE.store(sample_rate, Ordering::Release);
         STATS_CHANNELS.store(channels as u32, Ordering::Release);
         STATS_UNDERRUNS.store(0, Ordering::Release);
@@ -341,6 +586,7 @@ impl AudioPlayer {
             generation,
             cb_state,
             smoothed_av_delta_ms: None,
+            byte_decode_scratch: Vec::new(),
         })
     }
 
@@ -359,12 +605,7 @@ impl AudioPlayer {
         let rb = HeapRb::<f32>::new(capacity_samples.max(channels * 4096));
         let (producer, mut consumer) = rb.split();
 
-        let mut smoothed_fill_frames = initial_target_frames as f32;
-        let mut frac_pos: f64 = 0.0;
-        let mut prev_frame = vec![0.0_f32; channels];
-        let mut curr_frame = vec![0.0_f32; channels];
-        let mut buffering = true;
-        let mut muted_ramp: f32 = 0.0;
+        let mut engine = AudioResampleEngine::new(sample_rate, channels, initial_target_frames);
         let mut smoothed_hw_latency_ms: f32 = 0.0;
 
         let mut render_f32 = move |out_samples: &mut [f32], info: &cpal::OutputCallbackInfo| {
@@ -382,116 +623,46 @@ impl AudioPlayer {
                 };
                 cb_state_clone
                     .hw_latency_ms_bits
-                    .store(smoothed_hw_latency_ms.to_bits(), Ordering::Relaxed);
+                    .store(smoothed_hw_latency_ms.to_bits(), Ordering::Release);
                 STATS_HW_LATENCY_MS_BITS
                     .store(smoothed_hw_latency_ms.to_bits(), Ordering::Relaxed);
             }
 
-            let out_frames = out_samples.len() / channels;
-            let avail_frames = consumer.occupied_len() / channels;
-            let target_frames = cb_state_clone.target_frames.load(Ordering::Relaxed) as f32;
-
-            let buffer_ms = (avail_frames as f32) * 1000.0 / (sample_rate as f32);
-            let target_ms = target_frames * 1000.0 / (sample_rate as f32);
-            STATS_BUFFER_MS_BITS.store(buffer_ms.to_bits(), Ordering::Relaxed);
-            STATS_TARGET_MS_BITS.store(target_ms.to_bits(), Ordering::Relaxed);
-
-            if buffering {
-                let min_start = (target_frames as usize).max(out_frames + 2);
-                if avail_frames < min_start {
-                    out_samples.fill(0.0);
-                    muted_ramp = 0.0;
-                    STATS_DRIFT_PPM_BITS.store(0.0_f32.to_bits(), Ordering::Relaxed);
-                    return;
-                }
-                for ch in 0..channels {
-                    prev_frame[ch] = consumer.try_pop().unwrap_or(0.0);
-                }
-                for ch in 0..channels {
-                    curr_frame[ch] = consumer.try_pop().unwrap_or(0.0);
-                }
-                frac_pos = 0.0;
-                smoothed_fill_frames = avail_frames as f32;
-                buffering = false;
-            }
-
-            smoothed_fill_frames = smoothed_fill_frames * 0.985 + (avail_frames as f32) * 0.015;
-            let error_frames = smoothed_fill_frames - target_frames;
-            let deadband_ms = (target_ms * 0.15).clamp(2.0, 10.0);
-            let deadband_frames = (sample_rate as f32) * (deadband_ms / 1000.0);
-
-            let max_adj = if error_frames.abs() > (sample_rate as f32) * 0.04 {
-                0.02
-            } else {
-                0.005
-            };
-            let rate_step: f64 = if error_frames.abs() <= deadband_frames {
-                1.0
-            } else {
-                let adj = (error_frames / (sample_rate as f32 * 0.8)).clamp(-max_adj, max_adj);
-                1.0 + adj as f64
-            };
-
-            let drift_ppm = ((rate_step - 1.0) * 1_000_000.0) as f32;
-            STATS_DRIFT_PPM_BITS.store(drift_ppm.to_bits(), Ordering::Relaxed);
-
-            let muted = AUDIO_MUTED.load(Ordering::Relaxed);
+            let target_frames = cb_state_clone.target_frames.load(Ordering::Acquire) as f32;
+            let muted = AUDIO_MUTED.load(Ordering::Acquire);
             let target_gain = if muted {
                 0.0
             } else {
-                f32::from_bits(AUDIO_VOLUME_BITS.load(Ordering::Relaxed))
+                f32::from_bits(AUDIO_VOLUME_BITS.load(Ordering::Acquire))
             };
 
-            let mut underran = false;
-            for f in 0..out_frames {
-                muted_ramp += (target_gain - muted_ramp) * 0.01;
+            let outcome = engine.render(&mut consumer, out_samples, target_frames, target_gain);
 
-                while frac_pos >= 1.0 {
-                    if consumer.occupied_len() >= channels {
-                        prev_frame.copy_from_slice(&curr_frame);
-                        for ch in 0..channels {
-                            curr_frame[ch] = consumer.try_pop().unwrap_or(0.0);
-                        }
-                        frac_pos -= 1.0;
-                    } else {
-                        underran = true;
-                        for ch in 0..channels {
-                            prev_frame[ch] *= 0.9;
-                            curr_frame[ch] = 0.0;
-                        }
-                        frac_pos = 0.0;
-                        break;
-                    }
-                }
-
-                let t = frac_pos as f32;
-                let base = f * channels;
-                for ch in 0..channels {
-                    let sample = prev_frame[ch] + (curr_frame[ch] - prev_frame[ch]) * t;
-                    out_samples[base + ch] = (sample * muted_ramp).clamp(-1.0, 1.0);
-                }
-                frac_pos += rate_step;
-            }
-
-            if underran {
-                buffering = true;
+            STATS_BUFFER_MS_BITS.store(outcome.buffer_ms.to_bits(), Ordering::Relaxed);
+            STATS_TARGET_MS_BITS.store(outcome.target_ms.to_bits(), Ordering::Relaxed);
+            STATS_DRIFT_PPM_BITS.store(outcome.drift_ppm.to_bits(), Ordering::Relaxed);
+            if outcome.underran {
                 STATS_UNDERRUNS.fetch_add(1, Ordering::Relaxed);
             }
         };
 
         let err_fn = |err: cpal::Error| eprintln!("audio: WASAPI stream error: {err}");
+        // Pre-allocate 100 ms of f32 scratch before entering the real-time
+        // WASAPI callback so I16/U16 format conversion never heap-allocates on
+        // the audio thread.
+        let rt_scratch_cap = ((sample_rate as usize / 10).max(4096)).saturating_mul(channels);
 
         let stream = match sample_format {
             cpal::SampleFormat::F32 => device.build_output_stream(
-                config.clone(),
+                *config,
                 move |data: &mut [f32], info: &cpal::OutputCallbackInfo| render_f32(data, info),
                 err_fn,
                 None,
             ),
             cpal::SampleFormat::I16 => {
-                let mut scratch = Vec::<f32>::new();
+                let mut scratch = Vec::<f32>::with_capacity(rt_scratch_cap);
                 device.build_output_stream(
-                    config.clone(),
+                    *config,
                     move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
                         scratch.resize(data.len(), 0.0);
                         render_f32(&mut scratch, info);
@@ -504,9 +675,9 @@ impl AudioPlayer {
                 )
             }
             cpal::SampleFormat::U16 => {
-                let mut scratch = Vec::<f32>::new();
+                let mut scratch = Vec::<f32>::with_capacity(rt_scratch_cap);
                 device.build_output_stream(
-                    config.clone(),
+                    *config,
                     move |data: &mut [u16], info: &cpal::OutputCallbackInfo| {
                         scratch.resize(data.len(), 0.0);
                         render_f32(&mut scratch, info);
@@ -550,9 +721,9 @@ impl AudioPlayer {
         // Update smoothed A/V delta and target buffer depth, subtracting the
         // measured WASAPI hardware DAC playback latency from cpal 0.18's QPC
         // OutputCallbackInfo::timestamp() so software buffer + DAC latency align.
-        let lip_sync = AUDIO_LIP_SYNC.load(Ordering::Relaxed);
+        let lip_sync = AUDIO_LIP_SYNC.load(Ordering::Acquire);
         let hw_latency_ms =
-            f32::from_bits(self.cb_state.hw_latency_ms_bits.load(Ordering::Relaxed));
+            f32::from_bits(self.cb_state.hw_latency_ms_bits.load(Ordering::Acquire));
         let sync_adjust_ms = if let Some(delta) = av_delta_ms {
             if delta.is_finite() && delta.abs() < 2000.0 {
                 let calibrated = calibrate_av_delta_with_hw_latency(delta, hw_latency_ms);
@@ -572,20 +743,30 @@ impl AudioPlayer {
             0.0
         };
 
-        let target_frames = compute_target_frames(self.sample_rate, sync_adjust_ms);
+        let base_target_ms = audio_target_buffer_ms();
+        let target_frames = compute_target_frames_with_base(self.sample_rate, base_target_ms, sync_adjust_ms);
         self.cb_state
             .target_frames
-            .store(target_frames, Ordering::Relaxed);
+            .store(target_frames, Ordering::Release);
+
+        if self.channels == 0 {
+            return;
+        }
+        // Always push whole interleaved frames so L/R channel alignment in the
+        // ring buffer can never drift even on partial/truncated slices.
+        let aligned_len = (samples.len() / self.channels) * self.channels;
+        if aligned_len == 0 {
+            return;
+        }
 
         // Hard overrun cap: tighter in ultra-low-latency rhythm-game mode so
         // network bursts never inflate latency past target + 45 ms.
         let occupied_frames = self.producer.occupied_len() / self.channels;
-        let overrun_headroom_ms =
-            if audio_target_buffer_ms() <= ULTRA_LOW_LATENCY_AUDIO_THRESHOLD_MS {
-                45
-            } else {
-                120
-            };
+        let overrun_headroom_ms = if base_target_ms <= ULTRA_LOW_LATENCY_AUDIO_THRESHOLD_MS {
+            45
+        } else {
+            120
+        };
         let hard_cap_frames =
             target_frames as usize + (self.sample_rate as usize * overrun_headroom_ms / 1000);
         if occupied_frames > hard_cap_frames {
@@ -593,10 +774,38 @@ impl AudioPlayer {
             return;
         }
 
-        let written = self.producer.push_slice(samples);
-        if written < samples.len() {
+        let (_, overrun) = push_aligned_f32_frames(&mut self.producer, self.channels, samples);
+        if overrun {
             STATS_OVERRUNS.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Zero-copy fast path for pushing native-endian packed `f32` PCM bytes
+    /// (e.g. directly from FFmpeg `swr_convert` 32-byte-aligned output buffers)
+    /// without allocating or copying into an intermediate `Vec<f32>`.
+    /// Falls back to a reusable scratch buffer if `raw_bytes` is not 4-byte aligned.
+    pub fn push_ne_f32_bytes(&mut self, raw_bytes: &[u8], av_delta_ms: Option<f32>) {
+        let usable_bytes = raw_bytes.len() & !3;
+        if usable_bytes == 0 {
+            return;
+        }
+        let slice = &raw_bytes[..usable_bytes];
+        // Safety: `f32` has no invalid bit patterns and `align_to` splits out any
+        // unaligned prefix/suffix bytes safely.
+        let (prefix, aligned, suffix) = unsafe { slice.align_to::<f32>() };
+        if prefix.is_empty() && suffix.is_empty() {
+            self.push_samples(aligned, av_delta_ms);
+            return;
+        }
+        let sample_count = usable_bytes / 4;
+        let mut scratch = std::mem::take(&mut self.byte_decode_scratch);
+        scratch.clear();
+        scratch.reserve(sample_count);
+        for chunk in slice.as_chunks::<4>().0 {
+            scratch.push(f32::from_ne_bytes(*chunk));
+        }
+        self.push_samples(&scratch, av_delta_ms);
+        self.byte_decode_scratch = scratch;
     }
 }
 
@@ -605,6 +814,31 @@ impl Drop for AudioPlayer {
         clear_stats();
         println!("audio: WASAPI playback stopped on '{}'", self.device_name);
     }
+}
+
+/// Pushes whole interleaved frames into `producer` while preserving the
+/// `occupied_len() % channels == 0` invariant even when `samples` or vacant
+/// capacity is not frame-aligned. Returns `(samples_written, had_overrun)`.
+fn push_aligned_f32_frames<P: Producer<Item = f32>>(
+    producer: &mut P,
+    channels: usize,
+    samples: &[f32],
+) -> (usize, bool) {
+    if channels == 0 {
+        return (0, false);
+    }
+    let aligned_len = (samples.len() / channels) * channels;
+    if aligned_len == 0 {
+        return (0, false);
+    }
+    let vacant_aligned = (producer.vacant_len() / channels) * channels;
+    let to_push = aligned_len.min(vacant_aligned);
+    let written = if to_push > 0 {
+        producer.push_slice(&samples[..to_push])
+    } else {
+        0
+    };
+    (written, written < aligned_len)
 }
 
 /// Subtracts measured DAC playback delay (`playback - callback`) from raw
@@ -619,8 +853,11 @@ fn calibrate_av_delta_with_hw_latency(raw_av_delta_ms: f32, hw_latency_ms: f32) 
 }
 
 fn compute_target_frames(sample_rate: u32, av_sync_adjust_ms: f32) -> u32 {
-    let base_ms = audio_target_buffer_ms();
-    let delay_ms = AUDIO_DELAY_MS.load(Ordering::Relaxed) as f32;
+    compute_target_frames_with_base(sample_rate, audio_target_buffer_ms(), av_sync_adjust_ms)
+}
+
+fn compute_target_frames_with_base(sample_rate: u32, base_ms: f32, av_sync_adjust_ms: f32) -> u32 {
+    let delay_ms = AUDIO_DELAY_MS.load(Ordering::Acquire) as f32;
     // In ultra-low-latency rhythm-game mode (<= 25 ms), never let negative A/V
     // sync offset shrink the ring buffer below `base_ms`, preventing underrun
     // storms against 20 ms Opus packet arrival jitter.
@@ -641,6 +878,117 @@ fn compute_target_frames(sample_rate: u32, av_sync_adjust_ms: f32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    /// Reference implementation mirroring the pre-optimization per-sample
+    /// `try_pop()` + `occupied_len()` loop for equivalence and benchmark comparison.
+    struct LegacyResampleEngine {
+        sample_rate: u32,
+        channels: usize,
+        smoothed_fill_frames: f32,
+        frac_pos: f64,
+        prev_frame: Vec<f32>,
+        curr_frame: Vec<f32>,
+        buffering: bool,
+        muted_ramp: f32,
+    }
+
+    impl LegacyResampleEngine {
+        fn new(sample_rate: u32, channels: usize, initial_target_frames: u32) -> Self {
+            Self {
+                sample_rate,
+                channels,
+                smoothed_fill_frames: initial_target_frames as f32,
+                frac_pos: 0.0,
+                prev_frame: vec![0.0_f32; channels],
+                curr_frame: vec![0.0_f32; channels],
+                buffering: true,
+                muted_ramp: 0.0,
+            }
+        }
+
+        fn render<C: Consumer<Item = f32>>(
+            &mut self,
+            consumer: &mut C,
+            out_samples: &mut [f32],
+            target_frames: f32,
+            target_gain: f32,
+        ) -> bool {
+            let channels = self.channels;
+            let out_frames = out_samples.len() / channels;
+            let avail_frames = consumer.occupied_len() / channels;
+            let target_ms = target_frames * 1000.0 / (self.sample_rate as f32);
+
+            if self.buffering {
+                let min_start = (target_frames as usize).max(out_frames + 2);
+                if avail_frames < min_start {
+                    out_samples.fill(0.0);
+                    self.muted_ramp = 0.0;
+                    return false;
+                }
+                for slot in &mut self.prev_frame[..channels] {
+                    *slot = consumer.try_pop().unwrap_or(0.0);
+                }
+                for slot in &mut self.curr_frame[..channels] {
+                    *slot = consumer.try_pop().unwrap_or(0.0);
+                }
+                self.frac_pos = 0.0;
+                self.smoothed_fill_frames = avail_frames as f32;
+                self.buffering = false;
+            }
+
+            self.smoothed_fill_frames =
+                self.smoothed_fill_frames * 0.985 + (avail_frames as f32) * 0.015;
+            let error_frames = self.smoothed_fill_frames - target_frames;
+            let deadband_ms = (target_ms * 0.15).clamp(2.0, 10.0);
+            let deadband_frames = (self.sample_rate as f32) * (deadband_ms / 1000.0);
+            let max_adj = if error_frames.abs() > (self.sample_rate as f32) * 0.04 {
+                0.02
+            } else {
+                0.005
+            };
+            let rate_step: f64 = if error_frames.abs() <= deadband_frames {
+                1.0
+            } else {
+                let adj = (error_frames / (self.sample_rate as f32 * 0.8)).clamp(-max_adj, max_adj);
+                1.0 + adj as f64
+            };
+
+            let mut underran = false;
+            for f in 0..out_frames {
+                self.muted_ramp += (target_gain - self.muted_ramp) * 0.01;
+                while self.frac_pos >= 1.0 {
+                    if consumer.occupied_len() >= channels {
+                        self.prev_frame.copy_from_slice(&self.curr_frame);
+                        for slot in &mut self.curr_frame[..channels] {
+                            *slot = consumer.try_pop().unwrap_or(0.0);
+                        }
+                        self.frac_pos -= 1.0;
+                    } else {
+                        underran = true;
+                        for ch in 0..channels {
+                            self.prev_frame[ch] *= 0.9;
+                            self.curr_frame[ch] = 0.0;
+                        }
+                        self.frac_pos = 0.0;
+                        break;
+                    }
+                }
+                let t = self.frac_pos as f32;
+                let base = f * channels;
+                for ch in 0..channels {
+                    let sample =
+                        self.prev_frame[ch] + (self.curr_frame[ch] - self.prev_frame[ch]) * t;
+                    out_samples[base + ch] = (sample * self.muted_ramp).clamp(-1.0, 1.0);
+                }
+                self.frac_pos += rate_step;
+            }
+            if underran {
+                self.buffering = true;
+            }
+            underran
+        }
+    }
 
     #[test]
     fn test_list_audio_devices_enumerates_wasapi() {
@@ -696,5 +1044,121 @@ mod tests {
         assert_eq!(calibrate_av_delta_with_hw_latency(10.0, 0.0), 10.0);
         assert_eq!(calibrate_av_delta_with_hw_latency(20.0, f32::NAN), 20.0);
         assert_eq!(calibrate_av_delta_with_hw_latency(50.0, 500.0), -150.0);
+    }
+
+    #[test]
+    fn test_push_aligned_f32_frames_preserves_channel_alignment() {
+        // Capacity 5 on stereo (2 ch): max aligned fill is 4 samples (2 frames).
+        let (mut prod, cons) = HeapRb::<f32>::new(5).split();
+        let (w1, over1) = push_aligned_f32_frames(&mut prod, 2, &[1.0, 2.0, 3.0]);
+        assert_eq!(w1, 2);
+        assert!(!over1);
+        assert_eq!(cons.occupied_len() % 2, 0);
+
+        // Next push of 4 samples fits only 2 more aligned samples (vacant=3 -> aligned=2).
+        let (w2, over2) = push_aligned_f32_frames(&mut prod, 2, &[4.0, 5.0, 6.0, 7.0]);
+        assert_eq!(w2, 2);
+        assert!(over2);
+        assert_eq!(cons.occupied_len(), 4);
+        assert_eq!(cons.occupied_len() % 2, 0);
+    }
+
+    #[test]
+    fn test_lock_unpoison_recovers_after_panic() {
+        let m = Arc::new(Mutex::new(String::from("ok")));
+        let m2 = Arc::clone(&m);
+        let _ = std::thread::spawn(move || {
+            let mut g = m2.lock().unwrap();
+            *g = String::from("recovered");
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(*lock_unpoison(&m), "recovered");
+    }
+
+    #[test]
+    fn test_resample_engine_matches_legacy_across_wrap_drift_and_underrun() {
+        // Odd ring capacity (not a multiple of callback size) forces mid-frame
+        // wrap-around across `s0` and `s1` slices for both 2-ch and 4-ch paths.
+        for &(channels, cap_samples) in &[(2usize, 4097usize), (4usize, 4099usize)] {
+            let (mut prod_ref, mut cons_ref) = HeapRb::<f32>::new(cap_samples).split();
+            let (mut prod_opt, mut cons_opt) = HeapRb::<f32>::new(cap_samples).split();
+            let mut ref_eng = LegacyResampleEngine::new(48_000, channels, 480);
+            let mut opt_eng = AudioResampleEngine::new(48_000, channels, 480);
+
+            let mut out_ref = vec![0.0_f32; 240 * channels];
+            let mut out_opt = vec![0.0_f32; 240 * channels];
+
+            for step in 0..40 {
+                // Feed slightly varying amounts to trigger buffering -> drift -> underrun.
+                if step < 30 {
+                    let frames = if step < 5 { 300 } else if step < 18 { 260 } else { 210 };
+                    let chunk: Vec<f32> = (0..frames * channels)
+                        .map(|i| (((step * 17 + i) as f32) * 0.013).sin() * 0.7)
+                        .collect();
+                    prod_ref.push_slice(&chunk);
+                    prod_opt.push_slice(&chunk);
+                }
+
+                let gain = if step == 20 { 0.0 } else { 1.0 };
+                let u_ref = ref_eng.render(&mut cons_ref, &mut out_ref, 480.0, gain);
+                let u_opt = opt_eng
+                    .render(&mut cons_opt, &mut out_opt, 480.0, gain)
+                    .underran;
+
+                assert_eq!(u_opt, u_ref, "underrun mismatch at ch={channels} step={step}");
+                assert_eq!(out_opt, out_ref, "sample mismatch at ch={channels} step={step}");
+                assert_eq!(
+                    cons_opt.occupied_len(),
+                    cons_ref.occupied_len(),
+                    "ring fill mismatch at ch={channels} step={step}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bench_audio_callback_try_pop_vs_batch_slices() {
+        let channels = 2usize;
+        let sample_rate = 48_000u32;
+        let cb_frames = 480usize; // 10 ms WASAPI callback
+        let callbacks = 1000usize; // 10 seconds of 48 kHz stereo audio
+        let input_chunk: Vec<f32> = (0..cb_frames * channels)
+            .map(|i| ((i as f32) * 0.021).sin() * 0.6)
+            .collect();
+
+        // Pre-fill ringbuf with 20 ms to start immediately in steady state.
+        let (mut prod_ref, mut cons_ref) = HeapRb::<f32>::new(48_000 * channels).split();
+        let (mut prod_opt, mut cons_opt) = HeapRb::<f32>::new(48_000 * channels).split();
+        for _ in 0..4 {
+            prod_ref.push_slice(&input_chunk);
+            prod_opt.push_slice(&input_chunk);
+        }
+
+        let mut ref_eng = LegacyResampleEngine::new(sample_rate, channels, 960);
+        let mut opt_eng = AudioResampleEngine::new(sample_rate, channels, 960);
+        let mut out_ref = vec![0.0_f32; cb_frames * channels];
+        let mut out_opt = vec![0.0_f32; cb_frames * channels];
+
+        let t0 = Instant::now();
+        for _ in 0..callbacks {
+            prod_ref.push_slice(&input_chunk);
+            ref_eng.render(&mut cons_ref, &mut out_ref, 960.0, 1.0);
+        }
+        let legacy_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        for _ in 0..callbacks {
+            prod_opt.push_slice(&input_chunk);
+            opt_eng.render(&mut cons_opt, &mut out_opt, 960.0, 1.0);
+        }
+        let opt_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(out_ref, out_opt);
+        println!(
+            "[bench audio callback 10s@48kHz stereo ({callbacks}x480f)] legacy_try_pop={legacy_ms:.3}ms batch_as_slices={opt_ms:.3}ms speedup={:.2}x",
+            legacy_ms / opt_ms.max(1e-6)
+        );
     }
 }
