@@ -224,6 +224,10 @@ fn align32(v: usize) -> usize {
     (v + 31) & !31
 }
 
+fn align32_u64(v: u64) -> u64 {
+    (v + 31) & !31
+}
+
 struct VideoQueueWriter {
     handle: win32::HANDLE,
     base: *mut u8,
@@ -340,18 +344,29 @@ fn is_mapping_owned_by_current_user(handle: win32::HANDLE) -> bool {
 
 impl VideoQueueWriter {
     fn create(cx: u32, cy: u32, interval: u64) -> Result<Self, String> {
+        Self::create_named(VIDEO_QUEUE_NAME, cx, cy, interval)
+    }
+
+    fn create_named(queue_name: &str, cx: u32, cy: u32, interval: u64) -> Result<Self, String> {
         let cx = align4(cx);
         let cy = align4(cy);
-        let frame_size = (cx as usize) * (cy as usize) * 3 / 2;
+        let frame_size = (cx as u64) * (cy as u64) * 3 / 2;
 
-        let mut size = align32(std::mem::size_of::<QueueHeader>());
+        let mut size_u64 = align32_u64(std::mem::size_of::<QueueHeader>() as u64);
         let mut offsets = [0usize; 3];
         for off in &mut offsets {
-            *off = size;
-            size = align32(size + FRAME_HEADER_SIZE + frame_size);
+            if size_u64 > 0x7FFF_FFFF {
+                return Err(format!("{queue_name} queue size exceeds 2 GiB limit"));
+            }
+            *off = size_u64 as usize;
+            size_u64 = align32_u64(size_u64 + FRAME_HEADER_SIZE as u64 + frame_size);
         }
+        if size_u64 > 0x7FFF_FFFF {
+            return Err(format!("{queue_name} queue size exceeds 2 GiB limit"));
+        }
+        let size = size_u64 as usize;
 
-        let name = wide_null(VIDEO_QUEUE_NAME);
+        let name = wide_null(queue_name);
         let sddl_w = wide_null(VIDEO_QUEUE_SDDL);
         unsafe {
             let mut sd_ptr: *mut std::ffi::c_void = ptr::null_mut();
@@ -385,23 +400,22 @@ impl VideoQueueWriter {
                 win32::LocalFree(sd_ptr);
             }
             if handle.is_null() {
-                return Err("CreateFileMappingW(AwaCastVideoQueue) failed".to_string());
+                return Err(format!("CreateFileMappingW({queue_name}) failed"));
             }
             // If consumers (OBS/Zoom/FrameServer) kept the section alive across a restart,
             // verify ownership belongs to the current user SID before safely reusing it.
             let reused_existing = create_err == win32::ERROR_ALREADY_EXISTS;
             if reused_existing && !is_mapping_owned_by_current_user(handle) {
                 win32::CloseHandle(handle);
-                return Err(
-                    "AwaCastVideoQueue already exists and is not owned by the current user"
-                        .to_string(),
-                );
+                return Err(format!(
+                    "{queue_name} already exists and is not owned by the current user"
+                ));
             }
 
             let base = win32::MapViewOfFile(handle, win32::FILE_MAP_ALL_ACCESS, 0, 0, 0) as *mut u8;
             if base.is_null() {
                 win32::CloseHandle(handle);
-                return Err("MapViewOfFile(AwaCastVideoQueue) failed".to_string());
+                return Err(format!("MapViewOfFile({queue_name}) failed"));
             }
 
             // Always verify actual mapped RegionSize >= required queue size before writing.
@@ -415,20 +429,32 @@ impl VideoQueueWriter {
                 win32::UnmapViewOfFile(base.cast());
                 win32::CloseHandle(handle);
                 return Err(format!(
-                    "AwaCastVideoQueue mapped region too small ({} < {size})",
+                    "{queue_name} mapped region too small ({} < {size})",
                     mbi.RegionSize
                 ));
             }
 
-            ptr::write_bytes(base, 0, std::mem::size_of::<QueueHeader>());
-            let hdr = &*(base as *const QueueHeader);
-            hdr.state.store(SHARED_QUEUE_STATE_STARTING, Ordering::Release);
-            let hdr_mut = &mut *(base as *mut QueueHeader);
-            hdr_mut.offsets = [offsets[0] as u32, offsets[1] as u32, offsets[2] as u32];
-            hdr_mut.queue_type = 0;
-            hdr_mut.cx = cx;
-            hdr_mut.cy = cy;
-            hdr_mut.interval = interval;
+            // Transition any existing consumer out of READY before rewriting metadata,
+            // using raw-pointer/atomic accesses to avoid overlapping &/&mut references.
+            let hdr_ptr = base as *mut QueueHeader;
+            (*ptr::addr_of!((*hdr_ptr).state))
+                .store(SHARED_QUEUE_STATE_STARTING, Ordering::Release);
+            (*ptr::addr_of!((*hdr_ptr).write_idx)).store(0, Ordering::Relaxed);
+            (*ptr::addr_of!((*hdr_ptr).read_idx)).store(0, Ordering::Relaxed);
+            for slot in &(*ptr::addr_of!((*hdr_ptr).reserved)) {
+                slot.store(0, Ordering::Relaxed);
+            }
+            ptr::write(
+                ptr::addr_of_mut!((*hdr_ptr).offsets),
+                [offsets[0] as u32, offsets[1] as u32, offsets[2] as u32],
+            );
+            ptr::write(ptr::addr_of_mut!((*hdr_ptr).queue_type), 0);
+            ptr::write(ptr::addr_of_mut!((*hdr_ptr).cx), cx);
+            ptr::write(ptr::addr_of_mut!((*hdr_ptr).cy), cy);
+            ptr::write(ptr::addr_of_mut!((*hdr_ptr).interval), interval);
+            std::sync::atomic::fence(Ordering::Release);
+            (*ptr::addr_of!((*hdr_ptr).state))
+                .store(SHARED_QUEUE_STATE_STARTING, Ordering::Release);
 
             Ok(Self {
                 handle,
@@ -1097,6 +1123,27 @@ fn run_vcam_worker(init_w: u32, init_h: u32, interval_100ns: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::{offset_of, size_of};
+
+    fn unique_test_queue_name() -> String {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("AwaCastVideoQueueTest_{}_{}", std::process::id(), seq)
+    }
+
+    #[test]
+    fn queue_header_layout_matches_c_abi() {
+        assert_eq!(size_of::<QueueHeader>(), 80);
+        assert_eq!(offset_of!(QueueHeader, write_idx), 0);
+        assert_eq!(offset_of!(QueueHeader, read_idx), 4);
+        assert_eq!(offset_of!(QueueHeader, state), 8);
+        assert_eq!(offset_of!(QueueHeader, offsets), 12);
+        assert_eq!(offset_of!(QueueHeader, queue_type), 24);
+        assert_eq!(offset_of!(QueueHeader, cx), 28);
+        assert_eq!(offset_of!(QueueHeader, cy), 32);
+        assert_eq!(offset_of!(QueueHeader, interval), 40);
+        assert_eq!(offset_of!(QueueHeader, reserved), 48);
+    }
 
     #[test]
     fn align4_and_fit_support_1440p() {
@@ -1110,7 +1157,9 @@ mod tests {
 
     #[test]
     fn nv12_queue_writer_creates_writes_and_safely_reuses_while_consumer_open() {
-        let mut q1 = VideoQueueWriter::create(320, 180, 333_333).expect("create AwaCastVideoQueue");
+        let queue_name = unique_test_queue_name();
+        let mut q1 = VideoQueueWriter::create_named(&queue_name, 320, 180, 333_333)
+            .expect("create isolated test video queue");
         let y = vec![100u8; 320 * 180];
         let uv = vec![128u8; 320 * 90];
         q1.write_nv12(&y, 320, &uv, 320, 12345);
@@ -1118,13 +1167,13 @@ mod tests {
         assert_eq!(q1.header().read_idx.load(Ordering::Acquire), 1);
 
         // Simulate OBS/Zoom/FrameServer holding a read-only handle across a core restart.
-        let name = wide_null(VIDEO_QUEUE_NAME);
+        let name = wide_null(&queue_name);
         let reader_handle = unsafe { win32::OpenFileMappingW(win32::FILE_MAP_READ, 0, name.as_ptr()) };
         assert!(!reader_handle.is_null(), "read-only consumer must be able to open section");
 
         // Drop old writer while consumer still holds the section open, then recreate.
         drop(q1);
-        let mut q2 = VideoQueueWriter::create(320, 180, 333_333)
+        let mut q2 = VideoQueueWriter::create_named(&queue_name, 320, 180, 333_333)
             .expect("restart must safely reuse current-user-owned section");
         q2.write_nv12(&y, 320, &uv, 320, 67890);
         assert_eq!(q2.header().state.load(Ordering::Acquire), SHARED_QUEUE_STATE_READY);
