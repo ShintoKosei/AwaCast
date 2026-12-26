@@ -303,3 +303,257 @@ pub(crate) fn take_next_jpeg(buffer: &mut Vec<u8>) -> io::Result<Option<Vec<u8>>
     buffer.drain(..frame_len);
     Ok(Some(jpeg))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn take_next_jpeg_handles_valid_multiframe_extra_crlf_and_partial_chunks() {
+        let f1 = b"\xFF\xD8\xFF\xE0frame1\xFF\xD9";
+        let f2 = b"\xFF\xD8\xFF\xE0frame2-longer\xFF\xD9";
+        let mut wire = Vec::new();
+        wire.extend_from_slice(
+            format!(
+                "\r\n\r\n--frame\r\nContent-Type: image/jpeg\r\ncontent-length: {}\r\n\r\n",
+                f1.len()
+            )
+            .as_bytes(),
+        );
+        wire.extend_from_slice(f1);
+        wire.extend_from_slice(
+            format!(
+                "\r\n\r\n--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                f2.len()
+            )
+            .as_bytes(),
+        );
+        wire.extend_from_slice(f2);
+
+        let mut buf = Vec::new();
+        let mut frames = Vec::new();
+        // Feed 1 byte at a time to stress partial header & payload reassembly.
+        for &byte in &wire {
+            buf.push(byte);
+            while let Some(frame) = take_next_jpeg(&mut buf).expect("valid multipart stream") {
+                frames.push(frame);
+            }
+        }
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], f1);
+        assert_eq!(frames[1], f2);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn take_next_jpeg_rejects_overflow_zero_conflicting_and_oversized_headers() {
+        // usize::MAX Content-Length must error cleanly rather than overflowing header_end + 4 + len.
+        let mut overflow =
+            format!("--frame\r\nContent-Length: {}\r\n\r\nABCD", usize::MAX).into_bytes();
+        assert!(take_next_jpeg(&mut overflow).is_err());
+
+        // Zero-byte frame rejected.
+        let mut zero = b"--frame\r\nContent-Length: 0\r\n\r\n".to_vec();
+        assert!(take_next_jpeg(&mut zero).is_err());
+
+        // Exceeds MAX_BUFFER rejected immediately before buffering 8 MB.
+        let mut huge =
+            format!("--frame\r\nContent-Length: {}\r\n\r\nABCD", MAX_BUFFER + 1).into_bytes();
+        assert!(take_next_jpeg(&mut huge).is_err());
+
+        // Conflicting duplicate Content-Length rejected.
+        let mut conflict =
+            b"--frame\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\n12345678".to_vec();
+        assert!(take_next_jpeg(&mut conflict).is_err());
+
+        // Identical duplicate Content-Length accepted.
+        let mut dup_ok = b"--frame\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nABCD".to_vec();
+        assert_eq!(take_next_jpeg(&mut dup_ok).unwrap(), Some(b"ABCD".to_vec()));
+
+        // Missing Content-Length rejected.
+        let mut missing = b"--frame\r\nContent-Type: image/jpeg\r\n\r\nABCD".to_vec();
+        assert!(take_next_jpeg(&mut missing).is_err());
+
+        // Unterminated header exceeding MAX_PART_HEADER_BYTES fails fast.
+        let mut giant_hdr = vec![b'A'; MAX_PART_HEADER_BYTES + 16];
+        assert!(take_next_jpeg(&mut giant_hdr).is_err());
+    }
+
+    #[tokio::test]
+    async fn run_session_streams_frames_handles_truncation_bad_ct_stall_and_stop() {
+        // 1. Valid multi-frame stream + truncated trailing frame -> returns received frames then Ended.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 512];
+            let _ = sock.read(&mut req).await;
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nConnection: close\r\n\r\n\
+                --frame\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\n\xFF\xD8\xFF\xD9\r\n\
+                --frame\r\nContent-Type: image/jpeg\r\nContent-Length: 100\r\n\r\nPARTIAL";
+            let _ = sock.write_all(resp).await;
+            let _ = sock.shutdown().await;
+        });
+        let mut got = Vec::new();
+        let end = run_session_with_timeouts(
+            &format!("http://{addr}/video"),
+            None,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+            || true,
+            |jpeg| got.push(jpeg),
+        )
+        .await;
+        let _ = srv.await;
+        assert_eq!(end, MjpegEnd::Ended);
+        assert_eq!(got, vec![b"\xFF\xD8\xFF\xD9".to_vec()]);
+
+        // 2. Unexpected Content-Type fails immediately.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 512];
+            let _ = sock.read(&mut req).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nhi")
+                .await;
+        });
+        let end = run_session_with_timeouts(
+            &format!("http://{addr}/video"),
+            None,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+            || true,
+            |_| {},
+        )
+        .await;
+        let _ = srv.await;
+        assert!(matches!(end, MjpegEnd::Failed(msg) if msg.contains("unexpected MJPEG Content-Type")));
+
+        // 3. Stalled stream (headers sent, body silent) fails within stall_limit.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 512];
+            let _ = sock.read(&mut req).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n")
+                .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let end = run_session_with_timeouts(
+            &format!("http://{addr}/video"),
+            None,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_millis(120),
+            Duration::from_millis(30),
+            || true,
+            |_| {},
+        )
+        .await;
+        srv.abort();
+        assert!(matches!(end, MjpegEnd::Failed(msg) if msg.contains("stalled")));
+
+        // 4. Stop signal cancels while awaiting headers.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let running = Arc::new(AtomicBool::new(true));
+        let running_flip = Arc::clone(&running);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            running_flip.store(false, Ordering::Release);
+        });
+        let end = run_session_with_timeouts(
+            &format!("http://{addr}/video"),
+            None,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_millis(25),
+            || running.load(Ordering::Acquire),
+            |_| {},
+        )
+        .await;
+        srv.abort();
+        assert_eq!(end, MjpegEnd::Stopped);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(96))]
+
+        #[test]
+        fn prop_take_next_jpeg_never_panics_on_arbitrary_bytes(
+            data in prop::collection::vec(any::<u8>(), 0..4096),
+            chunk_sizes in prop::collection::vec(1usize..128, 1..64),
+        ) {
+            let mut buf = Vec::new();
+            let mut offset = 0usize;
+            let mut size_idx = 0usize;
+            while offset < data.len() {
+                let step = chunk_sizes[size_idx % chunk_sizes.len()];
+                size_idx += 1;
+                let end = offset.saturating_add(step).min(data.len());
+                buf.extend_from_slice(&data[offset..end]);
+                offset = end;
+
+                // Drain any extracted frames or stop cleanly on InvalidData.
+                let mut iterations = 0usize;
+                loop {
+                    iterations += 1;
+                    prop_assert!(iterations <= 512, "parser loop must always make progress");
+                    match take_next_jpeg(&mut buf) {
+                        Ok(Some(_)) => continue,
+                        Ok(None) => break,
+                        Err(_) => {
+                            buf.clear();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn prop_take_next_jpeg_roundtrips_arbitrary_payloads(
+            payloads in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..512), 1..6),
+            chunk_step in 1usize..64,
+        ) {
+            let mut wire = Vec::new();
+            for payload in &payloads {
+                wire.extend_from_slice(
+                    format!(
+                        "\r\n--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                        payload.len()
+                    )
+                    .as_bytes(),
+                );
+                wire.extend_from_slice(payload);
+            }
+            let mut buf = Vec::new();
+            let mut decoded = Vec::new();
+            for chunk in wire.chunks(chunk_step) {
+                buf.extend_from_slice(chunk);
+                while let Some(frame) = take_next_jpeg(&mut buf).expect("valid generated stream") {
+                    decoded.push(frame);
+                }
+            }
+            prop_assert_eq!(decoded, payloads);
+        }
+    }
+}

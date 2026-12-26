@@ -1106,4 +1106,90 @@ mod tests {
         assert!(r5.contains(r#"{"ok":true}"#));
         assert!(!r5.to_ascii_lowercase().contains("access-control-allow-origin"));
     }
+
+    #[tokio::test]
+    async fn http_server_rejects_conflicting_cl_transfer_encoding_truncated_body_and_huge_headers() {
+        let policy = AuthPolicy::Required("test-tok-xyz".to_string());
+
+        // 1. Conflicting Content-Length headers -> 400
+        let r1 = roundtrip(
+            "POST /api/flip HTTP/1.1\r\nHost: 127.0.0.1\r\nX-AwaCast-Token: test-tok-xyz\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}",
+            policy.clone(),
+        )
+        .await;
+        assert!(r1.starts_with("HTTP/1.1 400 Bad Request"));
+
+        // 2. Unsupported Transfer-Encoding -> 400
+        let r2 = roundtrip(
+            "POST /api/flip HTTP/1.1\r\nHost: 127.0.0.1\r\nX-AwaCast-Token: test-tok-xyz\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            policy.clone(),
+        )
+        .await;
+        assert!(r2.starts_with("HTTP/1.1 400 Bad Request"));
+
+        // 3. Premature EOF with truncated body -> 400
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = watch::channel(Arc::new(Vec::<u8>::new()));
+        let tx = Arc::new(tx);
+        let pol = Arc::new(policy.clone());
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let _ = handle_connection(sock, tx, rx, pol).await;
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"POST /api/flip HTTP/1.1\r\nHost: 127.0.0.1\r\nX-AwaCast-Token: test-tok-xyz\r\nContent-Length: 50\r\n\r\n{\"a\":",
+            )
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        let _ = srv.await;
+        let r3 = String::from_utf8_lossy(&resp);
+        assert!(r3.starts_with("HTTP/1.1 400 Bad Request"), "got: {r3}");
+
+        // 4. Oversized headers (> 16 KB) -> 431
+        let giant = format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}\r\n\r\n",
+            "A".repeat(MAX_HEADER_BYTES + 128)
+        );
+        let r4 = roundtrip(&giant, policy).await;
+        assert!(r4.starts_with("HTTP/1.1 431 Request Header Fields Too Large"), "got: {r4}");
+
+        // 5. CLI --port parsing edge cases
+        assert_eq!(parse_port_arg(&[]), 0);
+        assert_eq!(parse_port_arg(&["awacast".into(), "--port".into()]), 0);
+        assert_eq!(
+            parse_port_arg(&["awacast".into(), "--port".into(), "99999".into()]),
+            0
+        );
+        assert_eq!(
+            parse_port_arg(&["awacast".into(), "--port".into(), "18080".into()]),
+            18080
+        );
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn prop_parse_http_request_head_and_cli_args_never_panic(
+                raw_headers in prop::collection::vec(any::<u8>(), 0..2048),
+                cli_args in prop::collection::vec("\\PC{0,32}", 0..16),
+            ) {
+                if let Ok(head) = parse_http_request_head(&raw_headers) {
+                    prop_assert!(head.content_len <= MAX_BODY_BYTES);
+                    prop_assert!(!head.method.is_empty());
+                }
+                let _ = parse_port_arg(&cli_args);
+            }
+        }
+    }
 }

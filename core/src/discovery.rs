@@ -341,3 +341,83 @@ pub async fn discover_devices(request_id: u64) -> Result<Vec<AwaDevice>, String>
 
     Ok(devices)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn subnet_hosts_excludes_self_even_when_self_is_hotspot() {
+        let hotspot = Ipv4Addr::new(192, 168, 43, 1);
+        let hosts_on_hotspot = subnet_hosts(hotspot);
+        assert!(!hosts_on_hotspot.contains(&hotspot));
+        assert_eq!(hosts_on_hotspot.len(), 253);
+
+        let lan_ip = Ipv4Addr::new(192, 168, 1, 42);
+        let hosts_on_lan = subnet_hosts(lan_ip);
+        assert_eq!(hosts_on_lan.first().copied(), Some(hotspot));
+        assert!(!hosts_on_lan.contains(&lan_ip));
+        assert_eq!(hosts_on_lan.len(), 254);
+    }
+
+    #[test]
+    fn device_from_features_and_mdns_ports_handle_zero_and_invalid_inputs() {
+        let ip = Ipv4Addr::new(192, 168, 1, 88);
+        let dev = device_from_features(
+            ip,
+            FeaturesResponse {
+                resolutions: Some(vec!["1280x720".to_string()]),
+                stream_protocol: Some("RTSP".to_string()),
+                server_port: Some(0),
+                rtsp_port: Some(0),
+                input_source: Some("Screen".to_string()),
+            },
+        )
+        .expect("valid features");
+        assert_eq!(dev.control_port, HTTP_PORT);
+        assert_eq!(dev.stream_port, 8554);
+        assert_eq!(dev.source, "screen");
+
+        // Blank or oversized protocol rejected.
+        assert!(device_from_features(
+            ip,
+            FeaturesResponse {
+                resolutions: Some(vec!["720p".to_string()]),
+                stream_protocol: Some("   ".to_string()),
+                server_port: Some(8080),
+                rtsp_port: Some(8554),
+                input_source: None,
+            },
+        )
+        .is_none());
+
+        assert_eq!(resolve_mdns_ports("RTSP", 8080, None, None), (8554, 8080));
+        assert_eq!(resolve_mdns_ports("MJPEG", 0, Some("0"), Some("0")), (8080, 8080));
+        assert_eq!(
+            resolve_mdns_ports("RTSP", 8080, Some("9554"), Some("9080")),
+            (9554, 9080)
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn prop_resolve_mdns_ports_always_nonzero(
+            proto in "\\PC{0,32}",
+            raw_port in any::<u16>(),
+            prop_stream in prop::option::of("\\PC{0,16}"),
+            prop_control in prop::option::of("\\PC{0,16}"),
+        ) {
+            let (stream_port, control_port) = resolve_mdns_ports(
+                &proto,
+                raw_port,
+                prop_stream.as_deref(),
+                prop_control.as_deref(),
+            );
+            prop_assert!(stream_port > 0);
+            prop_assert!(control_port > 0);
+        }
+    }
+}

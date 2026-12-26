@@ -408,7 +408,12 @@ fn get_file_path(file: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_forward_ports, normalize_reverse_ports, validate_device_id};
+    use super::{
+        normalize_forward_ports, normalize_reverse_ports, parse_adb_devices_output,
+        validate_device_id, MAX_ADB_PORTS, MIN_USER_PORT,
+    };
+    use proptest::prelude::*;
+    use std::collections::HashSet;
 
     #[test]
     fn normalize_forward_ports_dedupes_filters_privileged_and_caps() {
@@ -442,6 +447,58 @@ mod tests {
         assert!(validate_device_id("abc\nrm -rf").is_err());
         assert!(validate_device_id("abc def").is_err());
         assert!(validate_device_id(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn parse_adb_devices_output_handles_daemon_banner_states_and_malicious_ids() {
+        let raw = "\
+* daemon not running; starting now at tcp:5037\r\n\
+* daemon started successfully\r\n\
+List of devices attached\r\n\
+ABC123456\tdevice\r\n\
+OFFLINE01\toffline\r\n\
+UNAUTH002\tunauthorized\r\n\
+-evil-flag\tdevice\r\n\
+ABC123456\tdevice\r\n\
+192.168.1.44:5555\tdevice product:pixel\r\n";
+        assert_eq!(
+            parse_adb_devices_output(raw),
+            vec!["ABC123456".to_string(), "192.168.1.44:5555".to_string()]
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn prop_adb_device_id_and_devices_parser_never_panic(raw in "\\PC{0,512}") {
+            let _ = validate_device_id(&raw);
+            let parsed = parse_adb_devices_output(&raw);
+            let mut seen = HashSet::new();
+            for id in parsed {
+                prop_assert!(validate_device_id(&id).is_ok());
+                prop_assert!(seen.insert(id));
+            }
+        }
+
+        #[test]
+        fn prop_adb_port_normalizers_enforce_invariants(ports in prop::collection::vec(any::<u16>(), 0..32)) {
+            let fwd = normalize_forward_ports(&ports);
+            prop_assert!(!fwd.is_empty() && fwd.len() <= MAX_ADB_PORTS);
+            let mut seen = HashSet::new();
+            for &p in &fwd {
+                prop_assert!(p >= MIN_USER_PORT);
+                prop_assert!(seen.insert(p));
+            }
+
+            let rev = normalize_reverse_ports(&ports);
+            prop_assert!(rev.len() <= MAX_ADB_PORTS);
+            seen.clear();
+            for &p in &rev {
+                prop_assert!(p >= MIN_USER_PORT);
+                prop_assert!(seen.insert(p));
+            }
+        }
     }
 }
 

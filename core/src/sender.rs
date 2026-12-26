@@ -3635,9 +3635,17 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    // Serialize tests that mutate process-global sender lifecycle / interrupt / fps statics
+    // so parallel cargo test threads never interfere with one another.
+    static TEST_SENDER_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn rtsp_interrupt_aborts_when_stopped_or_past_deadline() {
+        let _guard = lock_unpoisoned(&TEST_SENDER_LOCK);
+        stop_sender_and_wait(Duration::from_millis(200));
+
         SENDER_RUNNING.store(false, Ordering::Relaxed);
         RTSP_IO_DEADLINE_MS.store(0, Ordering::Relaxed);
         assert_eq!(unsafe { rtsp_interrupt_cb(ptr::null_mut()) }, 1);
@@ -3649,22 +3657,42 @@ mod tests {
         RTSP_IO_DEADLINE_MS.store(1, Ordering::Relaxed);
         assert_eq!(unsafe { rtsp_interrupt_cb(ptr::null_mut()) }, 1);
 
+        // Per-session interrupt MUST abort a stale session even when a newer session is running.
+        let cur_gen = SENDER_SESSION_GEN.load(Ordering::Acquire);
+        let stale = RtspInterrupt {
+            session_gen: cur_gen.wrapping_sub(1),
+            deadline_ms: AtomicU64::new(now_ms() + 60_000),
+        };
+        let active = RtspInterrupt {
+            session_gen: cur_gen,
+            deadline_ms: AtomicU64::new(now_ms() + 60_000),
+        };
+        assert_eq!(
+            unsafe { rtsp_interrupt_cb((&stale as *const RtspInterrupt) as *mut c_void) },
+            1
+        );
+        assert_eq!(
+            unsafe { rtsp_interrupt_cb((&active as *const RtspInterrupt) as *mut c_void) },
+            0
+        );
+
         SENDER_RUNNING.store(false, Ordering::Relaxed);
         RTSP_IO_DEADLINE_MS.store(0, Ordering::Relaxed);
     }
 
     fn in_flight_count() -> u32 {
-        let slots = PREVIEW_OUTSTANDING.lock().unwrap();
+        let slots = lock_unpoisoned(&PREVIEW_OUTSTANDING);
         preview_in_flight(&slots)
     }
 
     #[test]
     fn preview_in_flight_tracks_exact_ids() {
+        let _guard = lock_unpoisoned(&TEST_SENDER_LOCK);
         // One test rather than several: these share process-wide statics, and
         // the harness runs test functions on parallel threads.
         NEXT_PREVIEW_FRAME_ID.store(10, Ordering::Relaxed);
         refresh_preview_channel(); // MIN_VALID_ID becomes 10
-        PREVIEW_OUTSTANDING.lock().unwrap().copy_from_slice(&[10, 11]);
+        lock_unpoisoned(&PREVIEW_OUTSTANDING).copy_from_slice(&[10, 11]);
 
         // A stale id from before the refresh must not free a live slot.
         preview_frame_ack(9);
@@ -3719,6 +3747,7 @@ mod tests {
 
     #[test]
     fn fps_gate_credits_bursts_and_still_caps() {
+        let _guard = lock_unpoisoned(&TEST_SENDER_LOCK);
         TARGET_FPS.store(60, Ordering::Relaxed);
 
         // A clump of three every 50 ms is exactly 60 fps. The old deadline
@@ -3954,5 +3983,321 @@ mod tests {
         let mut opts = ff::Dictionary::new();
         apply_rtsp_security_opts(&mut opts);
         assert_eq!(opts.get("protocol_whitelist"), Some("rtsp,rtp,tcp,udp"));
+    }
+
+    #[test]
+    fn exponential_backoff_doubles_caps_resets_and_wakes_on_stop() {
+        let mut backoff =
+            ExponentialBackoff::new(Duration::from_millis(100), Duration::from_millis(600));
+        assert_eq!(backoff.attempts(), 0);
+        assert_eq!(backoff.next_delay(), Duration::from_millis(100));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(200));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(400));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(600));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(600));
+        assert_eq!(backoff.attempts(), 5);
+        backoff.reset();
+        assert_eq!(backoff.attempts(), 0);
+        assert_eq!(backoff.next_delay(), Duration::from_millis(100));
+
+        // Interruptible sleep aborts immediately when stop flips false.
+        let keep_going = Arc::new(AtomicBool::new(true));
+        let flipper = Arc::clone(&keep_going);
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            flipper.store(false, Ordering::Release);
+        });
+        let started = Instant::now();
+        let completed =
+            sleep_interruptible(Duration::from_secs(5), || keep_going.load(Ordering::Acquire));
+        let _ = t.join();
+        assert!(!completed);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn pts_tracker_handles_32bit_and_33bit_wraparound_nopts_spikes_and_rebase() {
+        // 1. 32-bit RTP wraparound at 90kHz + late pre-wrap out-of-order packet.
+        let mut t32 = PtsTracker::new(1, 90_000);
+        let p0 = t32.observe_packet(Some(0xFFFF_E000), None).unwrap();
+        let p1 = t32.observe_packet(Some(0xFFFF_F500), None).unwrap();
+        let p2 = t32.observe_packet(Some(0x0000_0A00), None).unwrap();
+        assert_eq!(p1 - p0, 0x1500);
+        assert_eq!(p2 - p1, 0x1500);
+        // Late out-of-order frame from just before wraparound boundary.
+        let late = t32.observe_packet(Some(0xFFFF_FC00), None).unwrap();
+        assert_eq!(p2 - late, 0x0E00);
+        // Backlog for a pre-wrap decoded frame while newest is post-wrap.
+        let backlog = t32.backlog_us(Some(0xFFFF_F500)).expect("valid wrapped backlog");
+        let expected_us = ((0x1500_u64 as f64) * 1e6 / 90_000.0).round() as u64;
+        assert!((backlog as i64 - expected_us as i64).abs() <= 2);
+
+        // 2. 33-bit MPEG-TS / SRT / RTMP wraparound at 90kHz.
+        let mut t33 = PtsTracker::new(1, 90_000);
+        let q0 = t33.observe_packet(Some(0x1_FFFF_E000), None).unwrap();
+        let q1 = t33.observe_packet(Some(0x1_FFFF_F500), None).unwrap();
+        let q2 = t33.observe_packet(Some(0x0000_0A00), None).unwrap();
+        assert_eq!(q1 - q0, 0x1500);
+        assert_eq!(q2 - q1, 0x1500);
+
+        // 3. AV_NOPTS_VALUE fallback to DTS, negative delta, single corrupt spike rejected,
+        //    and genuine 3-packet clock reset rebases cleanly.
+        let mut tr = PtsTracker::new(1, 90_000);
+        assert_eq!(tr.observe_packet(Some(ffi::AV_NOPTS_VALUE), None), None);
+        assert_eq!(
+            tr.observe_packet(Some(ffi::AV_NOPTS_VALUE), Some(90_000)),
+            Some(90_000)
+        );
+        assert_eq!(tr.observe_packet(Some(93_000), None), Some(93_000));
+        // Negative backlog (frame ahead of highest) returns None safely.
+        assert_eq!(tr.backlog_us(Some(99_000)), None);
+        // Single corrupt spike (i64::MAX) is ignored without poisoning highest_unwrapped.
+        assert_eq!(tr.observe_packet(Some(i64::MAX), None), None);
+        assert_eq!(tr.highest_unwrapped(), Some(93_000));
+        // Single negative extreme spike (i64::MIN + 1) does not overflow or poison.
+        assert_eq!(tr.observe_packet(Some(i64::MIN + 1), None), None);
+        assert_eq!(tr.highest_unwrapped(), Some(93_000));
+        // Genuine clock reset to 0, 3000, 6000 rebases on 3rd coherent packet.
+        assert_eq!(tr.observe_packet(Some(10_000_000), None), None);
+        assert_eq!(tr.observe_packet(Some(10_003_000), None), None);
+        assert_eq!(tr.observe_packet(Some(10_006_000), None), Some(10_006_000));
+        assert_eq!(tr.highest_unwrapped(), Some(10_006_000));
+
+        // 4. Degenerate timebase never divides by zero or produces NaN.
+        let mut bad_tb = PtsTracker::new(0, 0);
+        let _ = bad_tb.observe_packet(Some(1000), None);
+        assert_eq!(bad_tb.backlog_us(Some(1000)), None);
+        assert_eq!(bad_tb.unwrapped_to_seconds(1000), None);
+    }
+
+    #[test]
+    fn url_helpers_ema_and_poisoned_mutex_recovery_handle_edge_cases() {
+        assert_eq!(
+            extract_url_host("rtsp://192.168.1.5?token=123").as_deref(),
+            Some("192.168.1.5")
+        );
+        assert_eq!(
+            derive_rtsp_companion_url("RTSP://u:p@192.168.1.5:8554/live").as_deref(),
+            Some("rtsp://u:p@192.168.1.5:8555/live")
+        );
+        // Port u16::MAX must return None instead of overflowing.
+        assert_eq!(derive_rtsp_companion_url("rtsp://[::1]:65535/live"), None);
+
+        // Credential containing "127.0.0.1" must not trick loopback detection.
+        let prev_pref = RTSP_TRANSPORT_PREF.swap(2, Ordering::AcqRel);
+        let opts_remote = RtspLatencyOptions::from_globals("rtsp://user:127.0.0.1@192.168.1.5:8554/live");
+        let opts_v6_lo = RtspLatencyOptions::from_globals("rtsp://[::1]:8554/live");
+        RTSP_TRANSPORT_PREF.store(prev_pref, Ordering::Release);
+        assert_eq!(opts_remote.transport, "udp");
+        assert_eq!(opts_v6_lo.transport, "tcp");
+
+        // Zero dimension guard avoids NaN/Inf in preview_dimensions.
+        assert_eq!(preview_dimensions(0, 4000), (0, 0));
+        assert_eq!(preview_dimensions(4000, 0), (0, 0));
+
+        // ema_store ignores NaN / Infinity.
+        let slot = AtomicU32::new(10.0_f32.to_bits());
+        ema_store(&slot, f32::NAN);
+        ema_store(&slot, f32::INFINITY);
+        assert_eq!(f32::from_bits(slot.load(Ordering::Relaxed)), 10.0);
+
+        // Poisoned mutex recovers cleanly via lock_unpoisoned.
+        let m = Arc::new(Mutex::new(42u32));
+        let m2 = Arc::clone(&m);
+        let _ = thread::spawn(move || {
+            let _g = m2.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(*lock_unpoisoned(&m), 42);
+    }
+
+    #[test]
+    fn rapid_start_stop_reconnect_and_switch_state_machine_never_wedges() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let _guard = lock_unpoisoned(&TEST_SENDER_LOCK);
+        stop_sender_and_wait(Duration::from_millis(500));
+
+        // Bind an ephemeral MJPEG mock server that serves 2 minimal frames per connection,
+        // then closes so run_mjpeg exercises its reconnect-with-backoff loop.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mjpeg_port = listener.local_addr().unwrap().port();
+        let srv_stop = Arc::new(AtomicBool::new(false));
+        let srv_stop_clone = Arc::clone(&srv_stop);
+        let conn_count = Arc::new(AtomicU32::new(0));
+        let conn_count_clone = Arc::clone(&conn_count);
+
+        let srv_thread = thread::spawn(move || {
+            while !srv_stop_clone.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        conn_count_clone.fetch_add(1, Ordering::AcqRel);
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = sock.set_write_timeout(Some(Duration::from_millis(200)));
+                        let mut req = [0u8; 512];
+                        let _ = sock.read(&mut req);
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nConnection: close\r\n\r\n",
+                        );
+                        for _ in 0..2 {
+                            let _ = sock.write_all(
+                                b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\n\xFF\xD8\xFF\xD9\r\n",
+                            );
+                        }
+                        let _ = sock.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Reserve a guaranteed-closed ephemeral port for unreachable RTSP switch tests.
+        let closed_port = {
+            let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let (tx, _rx) = watch::channel(Arc::new(Vec::<u8>::new()));
+        let mjpeg_url = format!("http://127.0.0.1:{mjpeg_port}/video");
+        let rtsp_url = format!("rtsp://127.0.0.1:{closed_port}/live");
+        let push_opts = StreamStartOptions {
+            is_push_receiver: true,
+            ..Default::default()
+        };
+
+        // 1. Start MJPEG and confirm duplicate concurrent start is rejected cleanly.
+        assert!(start_sender_with_options(
+            StreamSource::Mjpeg,
+            mjpeg_url.clone(),
+            push_opts.clone(),
+            tx.clone(),
+        ));
+        assert!(!start_sender_with_options(
+            StreamSource::Mjpeg,
+            mjpeg_url.clone(),
+            push_opts.clone(),
+            tx.clone(),
+        ));
+        assert_eq!(sender_error_code(), "ALREADY_RUNNING");
+
+        // Wait until MJPEG has reconnected at least once (> 1 server connection).
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while conn_count.load(Ordering::Acquire) < 2 && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            conn_count.load(Ordering::Acquire) >= 2,
+            "MJPEG should reconnect with backoff after server closes mid-stream"
+        );
+
+        // 2. Double stop_sender() must NEVER wedge SENDER_STOPPING permanently!
+        stop_sender();
+        stop_sender();
+        stop_sender_and_wait(Duration::from_secs(2));
+        assert!(!sender_is_running());
+        assert!(!sender_is_stopping());
+        assert_eq!(sender_state_str(), "idle");
+
+        // 3. Rapid protocol switching (MJPEG <-> RTSP) over multiple cycles.
+        for i in 0..4 {
+            let (src, url) = if i % 2 == 0 {
+                (StreamSource::Mjpeg, mjpeg_url.clone())
+            } else {
+                (StreamSource::Rtsp, rtsp_url.clone())
+            };
+            assert!(
+                start_sender_with_options(src, url, push_opts.clone(), tx.clone()),
+                "start failed on cycle {i}"
+            );
+            thread::sleep(Duration::from_millis(35));
+            stop_sender_and_wait(Duration::from_secs(2));
+            assert!(!sender_is_running(), "still running after cycle {i}");
+            assert!(!sender_is_stopping(), "still stopping after cycle {i}");
+            assert_eq!(sender_state_str(), "idle");
+        }
+
+        srv_stop.store(true, Ordering::Release);
+        let _ = srv_thread.join();
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn prop_pts_tracker_high_loss_jitter_and_wraparound_never_panics(
+            tb_num in -2i32..=10,
+            tb_den in -2i32..=90_000,
+            // Mix normal ticks, extreme values, AV_NOPTS_VALUE, and 32/33-bit wrap regions.
+            packets in prop::collection::vec(
+                (
+                    prop::option::of(prop_oneof![
+                        Just(ffi::AV_NOPTS_VALUE),
+                        Just(i64::MAX),
+                        Just(i64::MIN + 1),
+                        0i64..200_000,
+                        0xFFFF_0000_i64..=0xFFFF_FFFF_i64,
+                        0x1_FFFF_0000_i64..=0x1_FFFF_FFFF_i64,
+                        any::<i64>(),
+                    ]),
+                    prop::option::of(any::<i64>()),
+                ),
+                1..80
+            ),
+        ) {
+            let mut tracker = PtsTracker::new(tb_num, tb_den);
+            for (pts, dts) in &packets {
+                if let Some(u) = tracker.observe_packet(*pts, *dts)
+                    && let Some(secs) = tracker.unwrapped_to_seconds(u)
+                {
+                    prop_assert!(secs.is_finite());
+                }
+                if let Some(backlog_us) = tracker.backlog_us(*pts) {
+                    prop_assert!(backlog_us <= 5_000_000);
+                }
+            }
+        }
+
+        #[test]
+        fn prop_exponential_backoff_monotonic_and_bounded(
+            initial_ms in 0u64..10_000,
+            max_ms in 0u64..60_000,
+            steps in 1usize..40,
+        ) {
+            let initial = Duration::from_millis(initial_ms);
+            let max = Duration::from_millis(max_ms);
+            let expected_floor = initial.max(Duration::from_millis(1));
+            let expected_cap = max.max(expected_floor);
+
+            let mut backoff = ExponentialBackoff::new(initial, max);
+            let mut prev = Duration::ZERO;
+            for _ in 0..steps {
+                let d = backoff.next_delay();
+                prop_assert!(d >= prev);
+                prop_assert!(d >= expected_floor);
+                prop_assert!(d <= expected_cap);
+                prev = d;
+            }
+            backoff.reset();
+            prop_assert_eq!(backoff.attempts(), 0);
+            prop_assert_eq!(backoff.next_delay(), expected_floor);
+        }
+
+        #[test]
+        fn prop_url_validators_and_redactor_never_panic(raw in "\\PC{0,256}") {
+            let _ = validate_stream_host(&raw);
+            let _ = validate_stream_url(StreamSource::Rtsp, &raw);
+            let _ = validate_stream_url(StreamSource::Mjpeg, &raw);
+            let _ = redact_url_credentials(&raw);
+            let _ = extract_url_host(&raw);
+            let _ = derive_rtsp_companion_url(&raw);
+            let _ = inject_rtsp_credentials(&raw, Some("user"), Some("pass"));
+        }
     }
 }

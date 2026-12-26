@@ -1472,4 +1472,127 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn validates_port_collisions_encodes_srt_streamid_and_handles_dual_hosts() {
+        // RTMP colliding with internal RTSP port (including default 0 -> 8554) is rejected.
+        let rtmp_collide = ReceiverConfig {
+            protocol: "rtmp".to_string(),
+            rtsp_port: 0,
+            rtmp_port: 8554,
+            ..Default::default()
+        };
+        assert!(validate_receiver_config(&rtmp_collide).is_err());
+
+        // WHIP colliding with internal RTSP port is rejected.
+        let whip_collide = ReceiverConfig {
+            protocol: "whip".to_string(),
+            rtsp_port: 8889,
+            whip_port: 8889,
+            ..Default::default()
+        };
+        assert!(validate_receiver_config(&whip_collide).is_err());
+
+        // SRT streamid percent-encodes query-breaking chars in user/pass.
+        let srt_auth = ReceiverConfig {
+            protocol: "srt".to_string(),
+            auth_user: "u&1".to_string(),
+            auth_pass: "p#2?x".to_string(),
+            ..Default::default()
+        };
+        let urls = build_push_urls(&srt_auth, "192.168.1.50");
+        assert!(urls.srt.contains("streamid=publish:awacast:u%261:p%232%3Fx&latency=50"));
+
+        // Dual hosts (LAN + USB RNDIS) emitted cleanly; loopback-only clears webrtcAdditionalHosts.
+        let whip_cfg = ReceiverConfig {
+            protocol: "whip".to_string(),
+            ..Default::default()
+        };
+        let dual_yaml =
+            generate_mediamtx_yaml_with_hosts(&whip_cfg, 19991, "192.168.1.50", Some("192.168.42.10"));
+        assert!(dual_yaml.contains("webrtcAdditionalHosts: [\"192.168.1.50\", \"192.168.42.10\"]"));
+
+        let loopback_cfg = ReceiverConfig {
+            protocol: "whip".to_string(),
+            bind_loopback_only: true,
+            ..Default::default()
+        };
+        let lo_yaml = generate_mediamtx_yaml_with_hosts(
+            &loopback_cfg,
+            19992,
+            "192.168.1.50",
+            Some("192.168.42.10"),
+        );
+        assert!(lo_yaml.contains("webrtcAdditionalHosts: []"));
+
+        // Excluded port reservation never collides.
+        let reserved = pick_free_localhost_port_excluding(&[8554, 8890, 1935, 8889, 8189]).unwrap();
+        assert!(!matches!(reserved, 8554 | 8890 | 1935 | 8889 | 8189));
+
+        // Repeated idle stop_receiver() is safe and idempotent.
+        stop_receiver();
+        stop_receiver();
+        assert!(!is_receiver_running());
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(96))]
+
+            #[test]
+            fn prop_mediamtx_config_yaml_and_urls_never_panic_or_leak_raw_newlines(
+                protocol in "\\PC{0,24}",
+                path in "\\PC{0,48}",
+                local_ip in "\\PC{0,32}",
+                usb_ip in prop::option::of("\\PC{0,32}"),
+                auth_user in "\\PC{0,48}",
+                auth_pass in "\\PC{0,48}",
+                srt_passphrase in "\\PC{0,90}",
+                rtsp_port in any::<u16>(),
+                srt_port in any::<u16>(),
+                rtmp_port in any::<u16>(),
+                whip_port in any::<u16>(),
+                whip_udp_port in any::<u16>(),
+                srt_latency_ms in any::<u32>(),
+                bind_loopback_only in any::<bool>(),
+            ) {
+                let escaped = yaml_escape(&auth_pass);
+                prop_assert!(!escaped.contains('\n'));
+                prop_assert!(!escaped.contains('\r'));
+
+                let cfg = ReceiverConfig {
+                    protocol,
+                    rtsp_port,
+                    srt_port,
+                    rtmp_port,
+                    whip_port,
+                    whip_udp_port,
+                    path,
+                    srt_passphrase,
+                    srt_latency_ms,
+                    auth_user,
+                    auth_pass,
+                    bind_loopback_only,
+                };
+                let _ = validate_receiver_config(&cfg);
+                let norm_path = normalize_stream_path(&cfg.path);
+                prop_assert!(!norm_path.is_empty());
+                let norm_proto = normalize_protocol(&cfg.protocol);
+                prop_assert!(matches!(norm_proto.as_str(), "srt" | "rtmp" | "rtsp" | "whip"));
+                let yaml = generate_mediamtx_yaml_with_hosts(
+                    &cfg,
+                    19990,
+                    &local_ip,
+                    usb_ip.as_deref(),
+                );
+                prop_assert!(yaml.contains("apiAddress: 127.0.0.1:19990"));
+                let urls = build_push_urls_with_usb(&cfg, &local_ip, usb_ip.as_deref());
+                prop_assert!(!urls.primary.is_empty());
+                let _ = parse_mediamtx_path_ready(&yaml);
+            }
+        }
+    }
 }
