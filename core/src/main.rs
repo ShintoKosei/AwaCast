@@ -20,11 +20,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AuthPolicy {
@@ -58,7 +59,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -119,7 +120,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[cfg(windows)]
-fn generate_ephemeral_token() -> String {
+fn generate_ephemeral_token() -> Result<String, String> {
     #[link(name = "bcrypt")]
     unsafe extern "system" {
         fn BCryptGenRandom(
@@ -140,24 +141,27 @@ fn generate_ephemeral_token() -> String {
         )
     };
     if status != 0 {
-        panic!("OS CSPRNG (BCryptGenRandom) failed with status {status}");
+        return Err(format!("OS CSPRNG (BCryptGenRandom) failed with status {status}"));
     }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[cfg(not(windows))]
-fn generate_ephemeral_token() -> String {
+fn generate_ephemeral_token() -> Result<String, String> {
     use std::io::Read;
     let mut bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
-        .expect("OS CSPRNG (/dev/urandom) failed");
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+        .map_err(|e| format!("OS CSPRNG (/dev/urandom) failed: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn resolve_auth_policy_from(token_env: Option<String>, allow_insecure_env: Option<String>) -> AuthPolicy {
+fn try_resolve_auth_policy_from(
+    token_env: Option<String>,
+    allow_insecure_env: Option<String>,
+) -> Result<AuthPolicy, String> {
     if let Some(tok) = token_env.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        return AuthPolicy::Required(tok);
+        return Ok(AuthPolicy::Required(tok));
     }
     if allow_insecure_env
         .as_deref()
@@ -165,11 +169,17 @@ fn resolve_auth_policy_from(token_env: Option<String>, allow_insecure_env: Optio
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     {
         eprintln!("[security] WARNING: AWACAST_CORE_ALLOW_INSECURE=1 enabled; local API auth is disabled");
-        return AuthPolicy::DisabledInsecureDev;
+        return Ok(AuthPolicy::DisabledInsecureDev);
     }
     // Fail-closed default: generate an unguessable in-memory token so accidental standalone runs
     // never expose an unauthenticated localhost control plane.
-    AuthPolicy::Required(generate_ephemeral_token())
+    Ok(AuthPolicy::Required(generate_ephemeral_token()?))
+}
+
+#[cfg(test)]
+fn resolve_auth_policy_from(token_env: Option<String>, allow_insecure_env: Option<String>) -> AuthPolicy {
+    try_resolve_auth_policy_from(token_env, allow_insecure_env)
+        .expect("OS CSPRNG available in tests")
 }
 
 fn authorize_request(
@@ -210,6 +220,20 @@ fn authorize_request(
     }
 }
 
+async fn write_all_bounded(
+    stream: &mut TcpStream,
+    data: &[u8],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match tokio::time::timeout(REQUEST_IO_TIMEOUT, stream.write_all(data)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(Box::new(e)),
+        Err(_) => Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "response write timed out",
+        ))),
+    }
+}
+
 async fn write_json_response(
     stream: &mut TcpStream,
     status: &str,
@@ -220,31 +244,131 @@ async fn write_json_response(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body_bytes.len()
     );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.write_all(&body_bytes).await?;
+    write_all_bounded(stream, resp.as_bytes()).await?;
+    write_all_bounded(stream, &body_bytes).await?;
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedRequestHead {
+    method: String,
+    path: String,
+    content_len: usize,
+    origin: Option<String>,
+    sec_fetch_site: Option<String>,
+    token_header: Option<String>,
+    auth_header: Option<String>,
+}
+
+fn parse_http_request_head(header_bytes: &[u8]) -> Result<ParsedRequestHead, (&'static str, &'static str)> {
+    let header_str = String::from_utf8_lossy(header_bytes);
+    let mut lines = header_str.lines();
+    let req_line = lines.next().unwrap_or("").trim();
+    let mut parts = req_line.split_whitespace();
+    let Some(method) = parts.next() else {
+        return Err(("400 Bad Request", "malformed HTTP request line"));
+    };
+    let Some(raw_path) = parts.next() else {
+        return Err(("400 Bad Request", "malformed HTTP request line"));
+    };
+    let path = raw_path.split('?').next().unwrap_or("/");
+
+    let mut content_len: Option<usize> = None;
+    let mut origin: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
+    let mut token_header: Option<String> = None;
+    let mut auth_header: Option<String> = None;
+
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(("400 Bad Request", "Transfer-Encoding is not supported"));
+        } else if key.eq_ignore_ascii_case("content-length") {
+            match val.parse::<usize>() {
+                Ok(len) if len <= MAX_BODY_BYTES => {
+                    if let Some(prev) = content_len {
+                        if prev != len {
+                            return Err(("400 Bad Request", "conflicting Content-Length headers"));
+                        }
+                    } else {
+                        content_len = Some(len);
+                    }
+                }
+                Ok(_) => {
+                    return Err(("413 Payload Too Large", "request body exceeds 64KB limit"));
+                }
+                Err(_) => {
+                    return Err(("400 Bad Request", "invalid Content-Length"));
+                }
+            }
+        } else if key.eq_ignore_ascii_case("origin") {
+            origin = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("sec-fetch-site") {
+            sec_fetch_site = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("x-awacast-token") {
+            token_header = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("authorization") {
+            auth_header = Some(val.to_string());
+        }
+    }
+
+    Ok(ParsedRequestHead {
+        method: method.to_string(),
+        path: path.to_string(),
+        content_len: content_len.unwrap_or(0),
+        origin,
+        sec_fetch_site,
+        token_header,
+        auth_header,
+    })
+}
+
+fn parse_port_arg(args: &[String]) -> u16 {
+    args.iter()
+        .position(|a| a == "--port")
+        .and_then(|idx| args.get(idx + 1))
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(0)
 }
 
 #[tokio::main]
 async fn main() {
     let boot = std::time::Instant::now();
-    let mut port: u16 = 0;
     let args: Vec<String> = std::env::args().collect();
-    if let Some(idx) = args.iter().position(|a| a == "--port") {
-        if let Some(p) = args.get(idx + 1).and_then(|s| s.parse::<u16>().ok()) {
-            port = p;
-        }
-    }
+    let port = parse_port_arg(&args);
 
-    let auth_policy = Arc::new(resolve_auth_policy_from(
+    let auth_policy = match try_resolve_auth_policy_from(
         std::env::var("AWACAST_CORE_TOKEN").ok(),
         std::env::var("AWACAST_CORE_ALLOW_INSECURE").ok(),
-    ));
+    ) {
+        Ok(policy) => Arc::new(policy),
+        Err(err) => {
+            eprintln!("[startup] fatal auth initialization failure: {err}");
+            std::process::exit(1);
+        }
+    };
 
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .await
-        .expect("failed to bind awacast-core localhost listener");
-    let bound_port = listener.local_addr().unwrap().port();
+    let listener = match TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("[startup] failed to bind awacast-core localhost listener on port {port}: {err}");
+            std::process::exit(1);
+        }
+    };
+    let bound_port = match listener.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(err) => {
+            eprintln!("[startup] failed to inspect bound localhost port: {err}");
+            std::process::exit(1);
+        }
+    };
     println!("AWACAST_CORE_PORT={bound_port}");
     let _ = std::io::stdout().flush();
     eprintln!(
@@ -258,18 +382,36 @@ async fn main() {
 
     let (preview_tx, preview_rx) = watch::channel(Arc::new(Vec::<u8>::new()));
     let preview_tx = Arc::new(preview_tx);
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
+        let permit = match conn_limit.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        let (stream, _) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(err) => {
+                drop(permit);
+                eprintln!("[http] accept error: {err}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
         };
         let tx = preview_tx.clone();
         let rx = preview_rx.clone();
         let policy = auth_policy.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_connection(stream, tx, rx, policy).await;
         });
     }
+}
+
+enum HeaderReadStatus {
+    Complete(usize),
+    TooLarge,
+    Closed,
 }
 
 async fn handle_connection(
@@ -284,87 +426,55 @@ async fn handle_connection(
         loop {
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
-                return Ok::<Option<usize>, std::io::Error>(None);
+                return Ok::<HeaderReadStatus, std::io::Error>(HeaderReadStatus::Closed);
             }
             buf.extend_from_slice(&tmp[..n]);
             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                return Ok(Some(pos + 4));
+                if pos + 4 > MAX_HEADER_BYTES {
+                    return Ok(HeaderReadStatus::TooLarge);
+                }
+                return Ok(HeaderReadStatus::Complete(pos + 4));
             }
             if buf.len() > MAX_HEADER_BYTES {
-                return Ok(None);
+                return Ok(HeaderReadStatus::TooLarge);
             }
         }
     })
     .await
     {
-        Ok(Ok(Some(end))) => end,
+        Ok(Ok(HeaderReadStatus::Complete(end))) => end,
+        Ok(Ok(HeaderReadStatus::TooLarge)) => {
+            let _ = write_json_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                &json!({ "ok": false, "error": "request headers exceed 16KB limit" }),
+            )
+            .await;
+            return Ok(());
+        }
         _ => return Ok(()),
     };
 
-    let header_str = String::from_utf8_lossy(&buf[..header_end]);
-    let mut lines = header_str.lines();
-    let req_line = lines.next().unwrap_or("");
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or("/");
-
-    let mut content_len: usize = 0;
-    let mut origin: Option<String> = None;
-    let mut sec_fetch_site: Option<String> = None;
-    let mut token_header: Option<String> = None;
-    let mut auth_header: Option<String> = None;
-
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("content-length") {
-                match val.parse::<usize>() {
-                    Ok(len) if len <= MAX_BODY_BYTES => content_len = len,
-                    Ok(_) => {
-                        write_json_response(
-                            &mut stream,
-                            "413 Payload Too Large",
-                            &json!({ "ok": false, "error": "request body exceeds 64KB limit" }),
-                        )
-                        .await?;
-                        return Ok(());
-                    }
-                    Err(_) => {
-                        write_json_response(
-                            &mut stream,
-                            "400 Bad Request",
-                            &json!({ "ok": false, "error": "invalid Content-Length" }),
-                        )
-                        .await?;
-                        return Ok(());
-                    }
-                }
-            } else if key.eq_ignore_ascii_case("origin") {
-                origin = Some(val.to_string());
-            } else if key.eq_ignore_ascii_case("sec-fetch-site") {
-                sec_fetch_site = Some(val.to_string());
-            } else if key.eq_ignore_ascii_case("x-awacast-token") {
-                token_header = Some(val.to_string());
-            } else if key.eq_ignore_ascii_case("authorization") {
-                auth_header = Some(val.to_string());
-            }
+    let head = match parse_http_request_head(&buf[..header_end]) {
+        Ok(h) => h,
+        Err((status, msg)) => {
+            write_json_response(&mut stream, status, &json!({ "ok": false, "error": msg })).await?;
+            return Ok(());
         }
-    }
+    };
 
     if let Err((status, msg)) = authorize_request(
         &auth_policy,
-        origin.as_deref(),
-        sec_fetch_site.as_deref(),
-        token_header.as_deref(),
-        auth_header.as_deref(),
+        head.origin.as_deref(),
+        head.sec_fetch_site.as_deref(),
+        head.token_header.as_deref(),
+        head.auth_header.as_deref(),
     ) {
         write_json_response(&mut stream, status, &json!({ "ok": false, "error": msg })).await?;
         return Ok(());
     }
 
-    if method == "OPTIONS" {
+    if head.method == "OPTIONS" {
         write_json_response(
             &mut stream,
             "405 Method Not Allowed",
@@ -375,41 +485,65 @@ async fn handle_connection(
     }
 
     let mut body = buf[header_end..].to_vec();
-    if body.len() < content_len {
+    if body.len() < head.content_len {
         let read_res = tokio::time::timeout(REQUEST_IO_TIMEOUT, async {
-            while body.len() < content_len {
+            while body.len() < head.content_len {
                 let n = stream.read(&mut tmp).await?;
                 if n == 0 {
-                    break;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "incomplete request body",
+                    ));
                 }
-                body.extend_from_slice(&tmp[..n]);
-                if body.len() > MAX_BODY_BYTES {
+                if body.len().saturating_add(n) > MAX_BODY_BYTES {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "payload too large",
                     ));
                 }
+                body.extend_from_slice(&tmp[..n]);
             }
             Ok::<(), std::io::Error>(())
         })
         .await;
-        if !matches!(read_res, Ok(Ok(()))) {
-            write_json_response(
-                &mut stream,
-                "408 Request Timeout",
-                &json!({ "ok": false, "error": "timed out reading request body" }),
-            )
-            .await?;
-            return Ok(());
+        match read_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                write_json_response(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    &json!({ "ok": false, "error": "request body exceeds 64KB limit" }),
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "ok": false, "error": "incomplete request body" }),
+                )
+                .await?;
+                return Ok(());
+            }
+            _ => {
+                write_json_response(
+                    &mut stream,
+                    "408 Request Timeout",
+                    &json!({ "ok": false, "error": "timed out reading request body" }),
+                )
+                .await?;
+                return Ok(());
+            }
         }
     }
-    body.truncate(content_len);
+    body.truncate(head.content_len);
 
     // Live MJPEG multipart preview stream (authenticated)
-    if method == "GET" && path == "/api/preview.mjpeg" {
+    if head.method == "GET" && head.path == "/api/preview.mjpeg" {
         let _mjpeg_guard = preview_shm::MjpegSubscriberGuard::enter();
         let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
-        stream.write_all(header.as_bytes()).await?;
+        write_all_bounded(&mut stream, header.as_bytes()).await?;
         loop {
             if preview_rx.changed().await.is_err() {
                 break;
@@ -422,13 +556,13 @@ async fn handle_connection(
                 "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
                 frame.len()
             );
-            if stream.write_all(part_header.as_bytes()).await.is_err() {
+            if write_all_bounded(&mut stream, part_header.as_bytes()).await.is_err() {
                 break;
             }
-            if stream.write_all(&frame).await.is_err() {
+            if write_all_bounded(&mut stream, &frame).await.is_err() {
                 break;
             }
-            if stream.write_all(b"\r\n").await.is_err() {
+            if write_all_bounded(&mut stream, b"\r\n").await.is_err() {
                 break;
             }
         }
@@ -436,18 +570,18 @@ async fn handle_connection(
     }
 
     // Latest single JPEG frame (authenticated)
-    if method == "GET" && path == "/api/preview/latest.jpg" {
+    if head.method == "GET" && head.path == "/api/preview/latest.jpg" {
         let frame = preview_rx.borrow().clone();
         if frame.is_empty() {
             let resp = "HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
-            stream.write_all(resp.as_bytes()).await?;
+            write_all_bounded(&mut stream, resp.as_bytes()).await?;
         } else {
             let hdr = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
                 frame.len()
             );
-            stream.write_all(hdr.as_bytes()).await?;
-            stream.write_all(&frame).await?;
+            write_all_bounded(&mut stream, hdr.as_bytes()).await?;
+            write_all_bounded(&mut stream, &frame).await?;
         }
         return Ok(());
     }
@@ -469,7 +603,7 @@ async fn handle_connection(
         }
     };
 
-    let (status, json_body) = dispatch(method, path, payload, &preview_tx).await;
+    let (status, json_body) = dispatch(&head.method, &head.path, payload, &preview_tx).await;
     write_json_response(&mut stream, status, &json_body).await?;
     Ok(())
 }
@@ -563,16 +697,14 @@ async fn dispatch(
             match start_res {
                 Ok(mut status) => {
                     // For TCP ingest (RTSP / RTMP), silently auto-enable `adb reverse` when a USB ADB device is connected.
-                    if status.protocol == "rtsp" || status.protocol == "rtmp" {
-                        if let Some(dev_id) = adb::adb_get_first_device_fast().await {
-                            if adb::reverse_ports(dev_id.clone(), vec![status.active_port])
-                                .await
-                                .is_ok()
-                            {
-                                mediamtx::set_adb_reverse_state(true, Some(dev_id));
-                                status = mediamtx::receiver_status();
-                            }
-                        }
+                    if (status.protocol == "rtsp" || status.protocol == "rtmp")
+                        && let Some(dev_id) = adb::adb_get_first_device_fast().await
+                        && adb::reverse_ports(dev_id.clone(), vec![status.active_port])
+                            .await
+                            .is_ok()
+                    {
+                        mediamtx::set_adb_reverse_state(true, Some(dev_id));
+                        status = mediamtx::receiver_status();
                     }
                     ("200 OK", json!({ "ok": true, "receiver": status }))
                 }
@@ -604,10 +736,25 @@ async fn dispatch(
         }
         ("POST", "/api/cam/init") => {
             let on = body["on"].as_bool().unwrap_or(false);
-            let width = body["width"].as_u64().unwrap_or(1280) as u32;
-            let height = body["height"].as_u64().unwrap_or(720) as u32;
-            let rotation = body["rotation"].as_u64().map(|v| v as u32);
-            let fps = body["fps"].as_f64().map(|v| v as f32);
+            let width = body["width"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .map(|v| v.clamp(16, 16384))
+                .unwrap_or(1280);
+            let height = body["height"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .map(|v| v.clamp(16, 16384))
+                .unwrap_or(720);
+            let rotation = body["rotation"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok());
+            let fps = body["fps"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| (v as f32).clamp(0.0, 240.0));
             vc::init_cam(on, height, width, rotation, fps);
             ("200 OK", json!({ "ok": true, "cam": vc::cam_status() }))
         }
@@ -696,7 +843,11 @@ async fn dispatch(
             ("200 OK", json!({ "ok": true }))
         }
         ("POST", "/api/sender/target_fps") => {
-            sender::set_target_fps(body["fps"].as_u64().unwrap_or(0) as u32);
+            let fps = body["fps"]
+                .as_u64()
+                .map(|v| u32::try_from(v).unwrap_or(240))
+                .unwrap_or(0);
+            sender::set_target_fps(fps);
             ("200 OK", json!({ "ok": true }))
         }
         ("POST", "/api/sender/low_latency") => {
@@ -722,7 +873,12 @@ async fn dispatch(
             ("200 OK", json!({ "ok": true }))
         }
         ("POST", "/api/audio/volume") => {
-            audio::set_audio_volume(body["volume"].as_f64().unwrap_or(1.0) as f32);
+            let volume = body["volume"]
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .map(|v| v as f32)
+                .unwrap_or(1.0);
+            audio::set_audio_volume(volume);
             ("200 OK", json!({ "ok": true }))
         }
         ("POST", "/api/audio/muted") => {
@@ -730,7 +886,11 @@ async fn dispatch(
             ("200 OK", json!({ "ok": true }))
         }
         ("POST", "/api/audio/delay") => {
-            audio::set_audio_delay_ms(body["delay_ms"].as_i64().unwrap_or(0) as i32);
+            let delay_ms = body["delay_ms"]
+                .as_i64()
+                .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+                .unwrap_or(0);
+            audio::set_audio_delay_ms(delay_ms);
             ("200 OK", json!({ "ok": true }))
         }
         ("POST", "/api/audio/lip_sync") => {
@@ -738,7 +898,11 @@ async fn dispatch(
             ("200 OK", json!({ "ok": true }))
         }
         ("POST", "/api/audio/target_buffer") => {
-            let target_ms = body["target_ms"].as_f64().unwrap_or(55.0) as f32;
+            let target_ms = body["target_ms"]
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .map(|v| v as f32)
+                .unwrap_or(55.0);
             audio::set_audio_target_buffer_ms(target_ms);
             ("200 OK", json!({ "ok": true, "target_buffer_ms": audio::audio_target_buffer_ms() }))
         }
@@ -766,16 +930,28 @@ async fn dispatch(
             }
         }
         ("POST", "/api/shutdown") => {
-            mediamtx::stop_receiver();
-            adb::clear_all_forwards().await;
-            adb::clear_all_reverses().await;
-            sender::stop_sender();
-            vc::init_cam(false, 720, 1280, Some(0), Some(30.0));
-            adb::adb_kill_server();
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                std::process::exit(0);
-            });
+            let stop_rec = tokio::task::spawn_blocking(mediamtx::stop_receiver);
+            let fwd_clear = tokio::time::timeout(
+                Duration::from_millis(1200),
+                adb::clear_all_forwards(),
+            );
+            let rev_clear = tokio::time::timeout(
+                Duration::from_millis(1200),
+                adb::clear_all_reverses(),
+            );
+            let _ = tokio::join!(stop_rec, fwd_clear, rev_clear);
+            let _ = tokio::task::spawn_blocking(|| {
+                sender::stop_sender_and_wait(Duration::from_millis(400));
+                vc::init_cam(false, 720, 1280, Some(0), Some(30.0));
+                adb::adb_kill_server();
+            })
+            .await;
+            let _ = std::thread::Builder::new()
+                .name("awacast-shutdown".to_string())
+                .spawn(|| {
+                    std::thread::sleep(Duration::from_millis(120));
+                    std::process::exit(0);
+                });
             ("200 OK", json!({ "ok": true }))
         }
         _ => ("404 Not Found", json!({ "error": "not found" })),

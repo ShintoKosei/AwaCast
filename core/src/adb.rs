@@ -1,17 +1,23 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Output;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::process::{Output, Stdio};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use serde::Serialize;
 use tokio::process::Command;
 use tokio::time::timeout;
 use crate::resources::resource_path;
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 async fn run_adb_timeout(args: &[&str], limit: Duration) -> Result<Output, String> {
     let adb = get_file_path("adb/adb.exe");
     let mut cmd = Command::new(&adb);
-    cmd.args(args);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -81,15 +87,38 @@ pub fn normalize_reverse_ports(ports: &[u16]) -> Vec<u16> {
     out
 }
 
+pub(crate) fn parse_adb_devices_output(stdout: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('*')
+            || trimmed.starts_with("List of devices")
+        {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(id) = parts.next() else {
+            continue;
+        };
+        let Some(state) = parts.next() else {
+            continue;
+        };
+        if state == "device" && validate_device_id(id).is_ok() && !ids.iter().any(|s| s == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
 async fn is_online_device(device_id: &str) -> bool {
     let Ok(output) = run_adb_timeout(&["devices"], Duration::from_millis(1200)).await else {
         return false;
     };
     let output_str = String::from_utf8_lossy(&output.stdout);
-    output_str.lines().skip(1).any(|line| {
-        let mut parts = line.split_whitespace();
-        parts.next() == Some(device_id) && parts.next() == Some("device")
-    })
+    parse_adb_devices_output(&output_str)
+        .iter()
+        .any(|id| id == device_id)
 }
 
 #[derive(Clone, Serialize, Debug)]
@@ -102,15 +131,7 @@ pub struct Device {
 pub async fn adb_get_first_device_fast() -> Option<String> {
     let output = run_adb_timeout(&["devices"], Duration::from_millis(800)).await.ok()?;
     let output_str = String::from_utf8_lossy(&output.stdout);
-    for line in output_str.lines().skip(1) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if let (Some(&id), Some(&"device")) = (parts.first(), parts.get(1)) {
-            if !id.is_empty() {
-                return Some(id.to_string());
-            }
-        }
-    }
-    None
+    parse_adb_devices_output(&output_str).into_iter().next()
 }
 
 pub async fn adb_get_devices() -> Vec<Device> {
@@ -119,24 +140,17 @@ pub async fn adb_get_devices() -> Vec<Device> {
     };
     let output_str = String::from_utf8_lossy(&output.stdout);
     let mut devices = Vec::new();
-    for line in output_str.lines().skip(1) {
-        if !line.trim().is_empty() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            let id = parts.first().copied().unwrap_or("");
-            if id.is_empty() || parts.get(1).copied() != Some("device") {
-                continue;
-            }
-            let model = match run_adb_timeout(
-                &["-s", id, "shell", "getprop", "ro.product.model"],
-                Duration::from_millis(1200),
-            )
-            .await
-            {
-                Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                Err(_) => String::new(),
-            };
-            devices.push(Device { id: id.to_string(), model });
-        }
+    for id in parse_adb_devices_output(&output_str) {
+        let model = match run_adb_timeout(
+            &["-s", &id, "shell", "getprop", "ro.product.model"],
+            Duration::from_millis(1200),
+        )
+        .await
+        {
+            Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            Err(_) => String::new(),
+        };
+        devices.push(Device { id, model });
     }
     devices
 }
@@ -165,24 +179,23 @@ pub async fn adb_connect_device(
     let mut active = Vec::new();
     for port in &normalized {
         let spec = format!("tcp:{port}");
-        let output = run_adb_timeout(
+        match run_adb_timeout(
             &["-s", &device_id, "forward", &spec, &spec],
             Duration::from_millis(1500),
         )
         .await
-        .map_err(|e| format!("Failed to run ADB {port} forward: {e}"))?;
-        if output.status.success() {
-            active.push(*port);
-        } else {
-            errors.push(format!(
+        {
+            Ok(output) if output.status.success() => active.push(*port),
+            Ok(output) => errors.push(format!(
                 "port {port}: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
-            ));
+            )),
+            Err(e) => errors.push(format!("port {port}: {e}")),
         }
     }
 
     if !active.is_empty() {
-        let mut guard = FORWARDED_PORTS.lock().unwrap();
+        let mut guard = lock_unpoisoned(&FORWARDED_PORTS);
         guard
             .get_or_insert_with(HashMap::new)
             .insert(device_id.clone(), active.clone());
@@ -207,7 +220,7 @@ pub async fn adb_disconnect_device(
     let device_id = device_id.trim();
     validate_device_id(device_id)?;
     let tracked = {
-        let mut guard = FORWARDED_PORTS.lock().unwrap();
+        let mut guard = lock_unpoisoned(&FORWARDED_PORTS);
         guard
             .as_mut()
             .and_then(|map| map.remove(device_id))
@@ -218,17 +231,21 @@ pub async fn adb_disconnect_device(
     let mut errors = Vec::new();
     for port in ports {
         let spec = format!("tcp:{port}");
-        let output = run_adb_timeout(
+        match run_adb_timeout(
             &["-s", device_id, "forward", "--remove", &spec],
             Duration::from_millis(800),
         )
         .await
-        .map_err(|e| format!("ADB error: {e}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if !stderr.contains("not found") && !stderr.contains("not exist") {
-                errors.push(format!("port {port}: {}", stderr.trim()));
+        {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let lower = stderr.to_ascii_lowercase();
+                if !lower.contains("not found") && !lower.contains("not exist") {
+                    errors.push(format!("port {port}: {}", stderr.trim()));
+                }
             }
+            Err(e) => errors.push(format!("port {port}: {e}")),
         }
     }
 
@@ -258,24 +275,23 @@ pub async fn reverse_ports(device_id: String, ports: Vec<u16>) -> Result<Vec<u16
     let mut errors = Vec::new();
     for port in &normalized {
         let spec = format!("tcp:{port}");
-        let output = run_adb_timeout(
+        match run_adb_timeout(
             &["-s", &device_id, "reverse", &spec, &spec],
             Duration::from_millis(1200),
         )
         .await
-        .map_err(|e| format!("Failed to run ADB reverse {port}: {e}"))?;
-        if output.status.success() {
-            active.push(*port);
-        } else {
-            errors.push(format!(
+        {
+            Ok(output) if output.status.success() => active.push(*port),
+            Ok(output) => errors.push(format!(
                 "port {port}: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
-            ));
+            )),
+            Err(e) => errors.push(format!("port {port}: {e}")),
         }
     }
 
     if !active.is_empty() {
-        let mut guard = REVERSED_PORTS.lock().unwrap();
+        let mut guard = lock_unpoisoned(&REVERSED_PORTS);
         guard
             .get_or_insert_with(HashMap::new)
             .insert(device_id.clone(), active.clone());
@@ -295,7 +311,7 @@ pub async fn clear_reverse(device_id: &str) -> Result<String, String> {
     }
     validate_device_id(device_id)?;
     let tracked = {
-        let mut guard = REVERSED_PORTS.lock().unwrap();
+        let mut guard = lock_unpoisoned(&REVERSED_PORTS);
         guard
             .as_mut()
             .and_then(|map| map.remove(device_id))
@@ -308,17 +324,21 @@ pub async fn clear_reverse(device_id: &str) -> Result<String, String> {
     let mut errors = Vec::new();
     for port in normalize_reverse_ports(&tracked) {
         let spec = format!("tcp:{port}");
-        let output = run_adb_timeout(
+        match run_adb_timeout(
             &["-s", device_id, "reverse", "--remove", &spec],
             Duration::from_millis(800),
         )
         .await
-        .map_err(|e| format!("ADB reverse clear error: {e}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if !stderr.contains("not found") && !stderr.contains("not exist") {
-                errors.push(format!("port {port}: {}", stderr.trim()));
+        {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let lower = stderr.to_ascii_lowercase();
+                if !lower.contains("not found") && !lower.contains("not exist") {
+                    errors.push(format!("port {port}: {}", stderr.trim()));
+                }
             }
+            Err(e) => errors.push(format!("port {port}: {e}")),
         }
     }
 
@@ -331,7 +351,7 @@ pub async fn clear_reverse(device_id: &str) -> Result<String, String> {
 
 pub async fn clear_all_reverses() {
     let device_ids: Vec<String> = {
-        let guard = REVERSED_PORTS.lock().unwrap();
+        let guard = lock_unpoisoned(&REVERSED_PORTS);
         guard
             .as_ref()
             .map(|map| map.keys().cloned().collect())
@@ -344,7 +364,7 @@ pub async fn clear_all_reverses() {
 
 pub async fn clear_all_forwards() {
     let device_ids: Vec<String> = {
-        let guard = FORWARDED_PORTS.lock().unwrap();
+        let guard = lock_unpoisoned(&FORWARDED_PORTS);
         guard
             .as_ref()
             .map(|map| map.keys().cloned().collect())
@@ -357,7 +377,29 @@ pub async fn clear_all_forwards() {
 
 pub fn adb_kill_server() {
     let adb = get_file_path("adb/adb.exe");
-    let _ = std::process::Command::new(adb).arg("kill-server").output();
+    let mut cmd = std::process::Command::new(adb);
+    cmd.arg("kill-server")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn get_file_path(file: &str) -> PathBuf {

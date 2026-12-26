@@ -3,7 +3,7 @@
 // loopback decode trigger into sender.rs.
 
 use crate::resources::resource_path;
-use crate::sender::{self, PreviewSink, StreamSource};
+use crate::sender::{self, ExponentialBackoff, PreviewSink, StreamSource, sleep_interruptible};
 use default_net::interface::Interface;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -12,9 +12,13 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn default_protocol() -> String {
     "srt".to_string()
@@ -141,10 +145,16 @@ struct ActiveReceiver {
 
 impl Drop for ActiveReceiver {
     fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(mut child) = lock_unpoisoned(&self.child).take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         let _ = fs::remove_file(&self.config_file);
     }
 }
 
+static RECEIVER_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 static ACTIVE_RECEIVER: Mutex<Option<ActiveReceiver>> = Mutex::new(None);
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
@@ -343,13 +353,13 @@ pub fn detect_network_ips() -> (String, Option<String>) {
     let mut lan_ip: Option<String> = None;
     let mut usb_ip: Option<String> = None;
 
-    if let Ok(iface) = Interface::default() {
-        if let Some(ip) = iface.ipv4.iter().map(|n| n.addr).find(|&ip| is_usable_ipv4(ip)) {
-            if is_usb_tether_interface(&iface, ip) {
-                usb_ip = Some(ip.to_string());
-            } else {
-                lan_ip = Some(ip.to_string());
-            }
+    if let Ok(iface) = Interface::default()
+        && let Some(ip) = iface.ipv4.iter().map(|n| n.addr).find(|&ip| is_usable_ipv4(ip))
+    {
+        if is_usb_tether_interface(&iface, ip) {
+            usb_ip = Some(ip.to_string());
+        } else {
+            lan_ip = Some(ip.to_string());
         }
     }
 
@@ -418,7 +428,11 @@ fn yaml_escape(raw: &str) -> String {
     // YAML 1.2 double-quoted scalars are a strict superset of JSON strings;
     // delegating to serde_json guarantees escaping of `\r`, `\n`, `\0`, `"`, `\`, and control chars.
     let encoded = serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".to_string());
-    encoded[1..encoded.len() - 1].to_string()
+    encoded
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or("")
+        .to_string()
 }
 
 fn validate_secret_field(field: &str, raw: &str, max_len: usize) -> Result<(), String> {
@@ -456,6 +470,20 @@ pub fn validate_receiver_config(cfg: &ReceiverConfig) -> Result<(), String> {
             return Err(format!("{label} must be in range 1024..=65535 (got {port})"));
         }
     }
+    let proto = normalize_protocol(&cfg.protocol);
+    let eff_rtsp = if cfg.rtsp_port == 0 { default_rtsp_port() } else { cfg.rtsp_port };
+    let eff_rtmp = if cfg.rtmp_port == 0 { default_rtmp_port() } else { cfg.rtmp_port };
+    let eff_whip = if cfg.whip_port == 0 { default_whip_port() } else { cfg.whip_port };
+    if proto == "rtmp" && eff_rtmp == eff_rtsp {
+        return Err(format!(
+            "rtmp_port ({eff_rtmp}) must not collide with internal rtsp_port ({eff_rtsp})"
+        ));
+    }
+    if proto == "whip" && eff_whip == eff_rtsp {
+        return Err(format!(
+            "whip_port ({eff_whip}) must not collide with internal rtsp_port ({eff_rtsp})"
+        ));
+    }
     Ok(())
 }
 
@@ -485,10 +513,11 @@ fn cleanup_orphan_config_files_in(dir: &Path) -> usize {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with("awc-mediamtx-") && name.ends_with(".yml") {
-            if fs::remove_file(&path).is_ok() {
-                removed += 1;
-            }
+        if name.starts_with("awc-mediamtx-")
+            && name.ends_with(".yml")
+            && fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
         }
     }
     removed
@@ -556,7 +585,11 @@ pub fn build_push_urls_with_usb(
     };
 
     let srt_streamid = if has_auth {
-        format!("publish:{path}:{user}:{pass}")
+        format!(
+            "publish:{path}:{}:{}",
+            percent_encode(user),
+            percent_encode(pass)
+        )
     } else {
         format!("publish:{path}")
     };
@@ -616,17 +649,38 @@ pub fn build_push_urls_with_usb(
 /// - Exposes localhost-only Control API on `api_port`
 /// - Populates `webrtcAdditionalHosts` with `local_ip` for STUN-less LAN WHIP
 pub fn generate_mediamtx_yaml(cfg: &ReceiverConfig, api_port: u16, local_ip: &str) -> String {
+    generate_mediamtx_yaml_with_hosts(cfg, api_port, local_ip, None)
+}
+
+pub fn generate_mediamtx_yaml_with_hosts(
+    cfg: &ReceiverConfig,
+    api_port: u16,
+    local_ip: &str,
+    usb_tether_ip: Option<&str>,
+) -> String {
     let path = normalize_stream_path(&cfg.path);
     let proto = normalize_protocol(&cfg.protocol);
     let enable_rtmp = if proto == "rtmp" { "yes" } else { "no" };
     let enable_srt = if proto == "srt" { "yes" } else { "no" };
     let enable_whip = if proto == "whip" { "yes" } else { "no" };
 
-    let additional_hosts = if !local_ip.trim().is_empty() && local_ip.trim() != "127.0.0.1" {
-        format!("[\"{}\"]", yaml_escape(local_ip.trim()))
-    } else {
-        "[]".to_string()
-    };
+    let mut host_entries: Vec<String> = Vec::new();
+    if !cfg.bind_loopback_only {
+        let primary_ip = local_ip.trim();
+        if !primary_ip.is_empty() && primary_ip != "127.0.0.1" {
+            host_entries.push(format!("\"{}\"", yaml_escape(primary_ip)));
+        }
+        if let Some(tip) = usb_tether_ip
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "127.0.0.1")
+        {
+            let formatted = format!("\"{}\"", yaml_escape(tip));
+            if !host_entries.contains(&formatted) {
+                host_entries.push(formatted);
+            }
+        }
+    }
+    let additional_hosts = format!("[{}]", host_entries.join(", "));
 
     let user = cfg.auth_user.trim();
     let pass = cfg.auth_pass.as_str();
@@ -788,43 +842,53 @@ fn active_protocol_port(cfg: &ReceiverConfig) -> u16 {
     }
 }
 
-fn pick_free_localhost_port() -> Result<u16, String> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|e| format!("failed to reserve MediaMTX API port: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("failed to read reserved API port: {e}"))?
-        .port();
-    Ok(port)
+fn pick_free_localhost_port_excluding(excluded: &[u16]) -> Result<u16, String> {
+    let mut held = Vec::new();
+    for _ in 0..16 {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|e| format!("failed to reserve MediaMTX API port: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("failed to read reserved API port: {e}"))?
+            .port();
+        if !excluded.contains(&port) {
+            return Ok(port);
+        }
+        held.push(listener);
+    }
+    Err("failed to reserve non-colliding MediaMTX API port".to_string())
 }
 
 pub fn is_receiver_running() -> bool {
-    ACTIVE_RECEIVER.lock().unwrap().is_some()
+    lock_unpoisoned(&ACTIVE_RECEIVER)
+        .as_ref()
+        .is_some_and(|a| !a.monitor_exited.load(Ordering::Acquire))
 }
 
 pub fn set_adb_reverse_state(active: bool, device_id: Option<String>) {
-    let guard = ACTIVE_RECEIVER.lock().unwrap();
+    let guard = lock_unpoisoned(&ACTIVE_RECEIVER);
     if let Some(rec) = guard.as_ref() {
         rec.adb_reverse_active.store(active, Ordering::Release);
-        *rec.adb_reverse_device.lock().unwrap() = if active { device_id } else { None };
+        *lock_unpoisoned(&rec.adb_reverse_device) = if active { device_id } else { None };
     }
 }
 
 pub fn receiver_status() -> ReceiverStatus {
     let exe = find_mediamtx_exe();
     let expected = expected_mediamtx_path().to_string_lossy().to_string();
-    let guard = ACTIVE_RECEIVER.lock().unwrap();
+    let guard = lock_unpoisoned(&ACTIVE_RECEIVER);
     if let Some(active) = guard.as_ref() {
         let proto = normalize_protocol(&active.config.protocol);
-        let err = active.error.lock().unwrap().clone();
+        let err = lock_unpoisoned(&active.error).clone();
+        let running = !active.monitor_exited.load(Ordering::Acquire);
         let rev_active = active.adb_reverse_active.load(Ordering::Acquire);
-        let rev_dev = active.adb_reverse_device.lock().unwrap().clone();
+        let rev_dev = lock_unpoisoned(&active.adb_reverse_device).clone();
         ReceiverStatus {
             mediamtx_available: exe.is_some(),
             mediamtx_path: exe.map(|p| p.to_string_lossy().to_string()),
             expected_path: expected,
-            running: true,
-            publisher_connected: active.publisher_connected.load(Ordering::Acquire),
+            running,
+            publisher_connected: running && active.publisher_connected.load(Ordering::Acquire),
             protocol: proto,
             local_ip: active.local_ip.clone(),
             usb_tether_ip: active.usb_tether_ip.clone(),
@@ -861,7 +925,7 @@ pub fn receiver_status() -> ReceiverStatus {
             path: normalize_stream_path(&default_cfg.path),
             auth_enabled: false,
             bind_loopback_only: false,
-            error: LAST_ERROR.lock().unwrap().clone(),
+            error: lock_unpoisoned(&LAST_ERROR).clone(),
         }
     }
 }
@@ -870,12 +934,13 @@ pub fn start_receiver(
     mut cfg: ReceiverConfig,
     preview_tx: PreviewSink,
 ) -> Result<ReceiverStatus, String> {
-    stop_receiver();
+    let _lifecycle = lock_unpoisoned(&RECEIVER_LIFECYCLE_LOCK);
+    stop_receiver_locked();
     // Clean any orphan plaintext MediaMTX YAML left behind by a previous abnormal exit.
     let _ = cleanup_orphan_config_files_in(&private_runtime_dir());
     // Ensure any active pull stream releases ports/decoder before receiver starts.
     sender::stop_sender_and_wait(Duration::from_millis(600));
-    *LAST_ERROR.lock().unwrap() = None;
+    *lock_unpoisoned(&LAST_ERROR) = None;
 
     let Some(exe_path) = find_mediamtx_exe() else {
         let expected = expected_mediamtx_path();
@@ -883,14 +948,14 @@ pub fn start_receiver(
             "mediamtx.exe not found. Place it at: {}",
             expected.to_string_lossy()
         );
-        *LAST_ERROR.lock().unwrap() = Some(msg.clone());
+        *lock_unpoisoned(&LAST_ERROR) = Some(msg.clone());
         return Err(msg);
     };
 
     cfg.protocol = normalize_protocol(&cfg.protocol);
     cfg.path = normalize_stream_path(&cfg.path);
     if let Err(err) = validate_receiver_config(&cfg) {
-        *LAST_ERROR.lock().unwrap() = Some(err.clone());
+        *lock_unpoisoned(&LAST_ERROR) = Some(err.clone());
         return Err(err);
     }
     if cfg.rtsp_port == 0 {
@@ -909,18 +974,20 @@ pub fn start_receiver(
         cfg.whip_udp_port = default_whip_udp_port();
     }
 
-    let api_port = pick_free_localhost_port()?;
+    let api_port = pick_free_localhost_port_excluding(&[
+        cfg.rtsp_port,
+        cfg.srt_port,
+        cfg.rtmp_port,
+        cfg.whip_port,
+        cfg.whip_udp_port,
+    ])?;
     let (local_ip, usb_tether_ip) = detect_network_ips();
-    let mut yaml = generate_mediamtx_yaml(&cfg, api_port, &local_ip);
-    if let Some(ref tip) = usb_tether_ip {
-        let single = format!("webrtcAdditionalHosts: [\"{}\"]", yaml_escape(&local_ip));
-        let dual = format!(
-            "webrtcAdditionalHosts: [\"{}\", \"{}\"]",
-            yaml_escape(&local_ip),
-            yaml_escape(tip)
-        );
-        yaml = yaml.replace(&single, &dual);
-    }
+    let yaml = generate_mediamtx_yaml_with_hosts(
+        &cfg,
+        api_port,
+        &local_ip,
+        usb_tether_ip.as_deref(),
+    );
     let config_file = write_unique_config_file(api_port, &yaml)?;
 
     let mut cmd = Command::new(&exe_path);
@@ -942,7 +1009,9 @@ pub fn start_receiver(
         Ok(c) => c,
         Err(e) => {
             let _ = fs::remove_file(&config_file);
-            return Err(format!("failed to launch mediamtx: {e}"));
+            let msg = format!("failed to launch mediamtx: {e}");
+            *lock_unpoisoned(&LAST_ERROR) = Some(msg.clone());
+            return Err(msg);
         }
     };
 
@@ -966,19 +1035,34 @@ pub fn start_receiver(
     let path_name = cfg.path.clone();
     let rtsp_port = cfg.rtsp_port;
 
-    let monitor_handle = thread::spawn(move || {
-        run_mediamtx_monitor(
-            api_port,
-            rtsp_port,
-            path_name,
-            preview_tx,
-            monitor_stop,
-            monitor_pub,
-            monitor_err,
-            monitor_child,
-        );
-        monitor_done.store(true, Ordering::Release);
-    });
+    let monitor_handle = match thread::Builder::new()
+        .name("mediamtx-monitor".to_string())
+        .spawn(move || {
+            run_mediamtx_monitor(
+                api_port,
+                rtsp_port,
+                path_name,
+                preview_tx,
+                monitor_stop,
+                monitor_pub,
+                monitor_err,
+                monitor_child,
+            );
+            monitor_done.store(true, Ordering::Release);
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            stop_flag.store(true, Ordering::Release);
+            if let Some(mut c) = lock_unpoisoned(&child_arc).take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            let _ = fs::remove_file(&config_file);
+            let msg = format!("failed to spawn MediaMTX monitor thread: {e}");
+            *lock_unpoisoned(&LAST_ERROR) = Some(msg.clone());
+            return Err(msg);
+        }
+    };
 
     let safe_push = sender::redact_url_credentials(&push_urls.primary);
     let safe_usb = push_urls.usb_primary.as_deref().map(sender::redact_url_credentials);
@@ -992,7 +1076,7 @@ pub fn start_receiver(
         safe_usb
     );
 
-    *ACTIVE_RECEIVER.lock().unwrap() = Some(ActiveReceiver {
+    *lock_unpoisoned(&ACTIVE_RECEIVER) = Some(ActiveReceiver {
         config: cfg,
         local_ip,
         usb_tether_ip,
@@ -1015,14 +1099,19 @@ pub fn start_receiver(
 }
 
 pub fn stop_receiver() {
-    let active = ACTIVE_RECEIVER.lock().unwrap().take();
+    let _lifecycle = lock_unpoisoned(&RECEIVER_LIFECYCLE_LOCK);
+    stop_receiver_locked();
+}
+
+fn stop_receiver_locked() {
+    let active = lock_unpoisoned(&ACTIVE_RECEIVER).take();
     let Some(mut active) = active else {
         return;
     };
 
     // 1. Signal stop and kill MediaMTX IMMEDIATELY to release ports & unblock any HTTP poll.
     active.stop_flag.store(true, Ordering::Release);
-    if let Some(mut child) = active.child.lock().unwrap().take() {
+    if let Some(mut child) = lock_unpoisoned(&active.child).take() {
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -1033,17 +1122,22 @@ pub fn stop_receiver() {
         sender::stop_sender();
     }
 
-    // 3. Bounded wait for monitor thread (target < 150ms total stop latency).
+    // 3. Bounded wait for monitor thread (> 250ms HTTP client timeout so normal teardown always joins cleanly).
     if let Some(handle) = active.monitor_handle.take() {
         let wait_start = std::time::Instant::now();
         while !active.monitor_exited.load(Ordering::Acquire)
-            && wait_start.elapsed() < Duration::from_millis(150)
+            && wait_start.elapsed() < Duration::from_millis(500)
         {
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(5));
         }
         if active.monitor_exited.load(Ordering::Acquire) {
             let _ = handle.join();
         }
+    }
+
+    // Close any race where the monitor thread triggered loopback start right as stop_flag flipped.
+    if sender::sender_is_running() {
+        sender::stop_sender();
     }
 
     let _ = fs::remove_file(&active.config_file);
@@ -1063,11 +1157,15 @@ fn run_mediamtx_monitor(
 ) {
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(250))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
     {
         Ok(c) => c,
         Err(e) => {
-            *error_slot.lock().unwrap() = Some(format!("MediaMTX monitor client error: {e}"));
+            let msg = format!("MediaMTX monitor client error: {e}");
+            *lock_unpoisoned(&error_slot) = Some(msg.clone());
+            *lock_unpoisoned(&LAST_ERROR) = Some(msg);
             return;
         }
     };
@@ -1075,22 +1173,26 @@ fn run_mediamtx_monitor(
     let api_url = format!("http://127.0.0.1:{api_port}/v3/paths/get/{path_name}");
     let loopback_rtsp_url = format!("rtsp://127.0.0.1:{rtsp_port}/{path_name}");
     let mut loopback_started = false;
+    let mut loopback_retry_backoff =
+        ExponentialBackoff::new(Duration::from_millis(200), Duration::from_millis(2000));
+    let mut next_loopback_attempt = std::time::Instant::now();
 
     while !stop_flag.load(Ordering::Acquire) {
         // Check if MediaMTX exited unexpectedly.
         {
-            let mut guard = child_arc.lock().unwrap();
-            if let Some(child) = guard.as_mut() {
-                if let Ok(Some(status)) = child.try_wait() {
-                    let msg = format!("mediamtx exited unexpectedly ({status})");
-                    eprintln!("mediamtx: {msg}");
-                    *error_slot.lock().unwrap() = Some(msg);
-                    if loopback_started {
-                        sender::stop_sender();
-                    }
-                    publisher_connected.store(false, Ordering::Release);
-                    return;
+            let mut guard = lock_unpoisoned(&child_arc);
+            if let Some(child) = guard.as_mut()
+                && let Ok(Some(status)) = child.try_wait()
+            {
+                let msg = format!("mediamtx exited unexpectedly ({status})");
+                eprintln!("mediamtx: {msg}");
+                *lock_unpoisoned(&error_slot) = Some(msg.clone());
+                *lock_unpoisoned(&LAST_ERROR) = Some(msg);
+                if loopback_started || sender::sender_is_running() {
+                    sender::stop_sender();
                 }
+                publisher_connected.store(false, Ordering::Release);
+                return;
             }
         }
 
@@ -1102,9 +1204,20 @@ fn run_mediamtx_monitor(
             _ => false,
         };
 
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+
         if is_ready {
             publisher_connected.store(true, Ordering::Release);
-            if !loopback_started || (!sender::sender_is_running() && !sender::sender_is_stopping()) {
+            let sender_running = sender::sender_is_running();
+            let sender_stopping = sender::sender_is_stopping();
+            if sender_running {
+                loopback_started = true;
+                loopback_retry_backoff.reset();
+            } else if !sender_stopping
+                && (!loopback_started || std::time::Instant::now() >= next_loopback_attempt)
+            {
                 // Force ultra-low-latency loopback decode (nobuffer + low_delay + tcp_nodelay=1).
                 sender::set_low_latency_mode(true);
                 if sender::start_sender_with_options(
@@ -1117,25 +1230,33 @@ fn run_mediamtx_monitor(
                     preview_tx.clone(),
                 ) {
                     loopback_started = true;
+                    next_loopback_attempt =
+                        std::time::Instant::now() + loopback_retry_backoff.next_delay();
                     println!(
                         "mediamtx: publisher ready -> loopback decode started ({loopback_rtsp_url})"
                     );
+                } else {
+                    loopback_started = true;
+                    next_loopback_attempt =
+                        std::time::Instant::now() + loopback_retry_backoff.next_delay();
                 }
             }
         } else if loopback_started {
             publisher_connected.store(false, Ordering::Release);
             loopback_started = false;
+            loopback_retry_backoff.reset();
+            next_loopback_attempt = std::time::Instant::now();
             sender::stop_sender();
             println!("mediamtx: publisher disconnected -> waiting for publisher");
         } else {
             publisher_connected.store(false, Ordering::Release);
+            loopback_retry_backoff.reset();
         }
 
-        for _ in 0..8 {
-            if stop_flag.load(Ordering::Acquire) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(25));
+        if !sleep_interruptible(Duration::from_millis(200), || {
+            !stop_flag.load(Ordering::Acquire)
+        }) {
+            break;
         }
     }
 }

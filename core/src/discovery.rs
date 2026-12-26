@@ -11,6 +11,7 @@ const SERVICE_TYPE: &str = "_awacast._tcp.local.";
 const HTTP_PORT: u16 = 8080;
 const MDNS_WINDOW: Duration = Duration::from_secs(3);
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_millis(700);
+const MAX_DISCOVERY_BODY_BYTES: usize = 64 * 1024;
 static SCAN_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -52,7 +53,7 @@ struct FeaturesResponse {
 }
 
 fn begin_scan() -> u64 {
-    SCAN_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
+    SCAN_GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
 }
 
 fn is_cancelled(generation: u64) -> bool {
@@ -73,9 +74,36 @@ fn add_device(
 
 fn emit_device(_request_id: u64, _device: &AwaDevice) {}
 
+pub(crate) fn resolve_mdns_ports(
+    protocol: &str,
+    raw_port: u16,
+    prop_stream_port: Option<&str>,
+    prop_control_port: Option<&str>,
+) -> (u16, u16) {
+    let is_rtsp = protocol.to_ascii_uppercase().contains("RTSP");
+    let control_port = prop_control_port
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(HTTP_PORT);
+    let fallback_stream_port = if is_rtsp && (raw_port == 0 || raw_port == HTTP_PORT) {
+        8554
+    } else if raw_port > 0 {
+        raw_port
+    } else if is_rtsp {
+        8554
+    } else {
+        HTTP_PORT
+    };
+    let stream_port = prop_stream_port
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(fallback_stream_port);
+    (stream_port, control_port)
+}
+
 fn scan_mdns_blocking(
     generation: u64,
-    request_id: u64,
+    _request_id: u64,
 ) -> Result<Vec<AwaDevice>, String> {
     let daemon = ServiceDaemon::new().map_err(|e| format!("Could not start mDNS: {e}"))?;
     let result = (|| {
@@ -96,32 +124,20 @@ fn scan_mdns_blocking(
                     };
                     let protocol = info
                         .get_property_val_str("proto")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && s.len() <= 64)
                         .unwrap_or("MJPEG")
                         .to_owned();
-                    let is_rtsp = protocol.to_ascii_uppercase().contains("RTSP");
-                    let raw_port = info.get_port();
-                    let control_port = info
-                        .get_property_val_str("control_port")
-                        .and_then(|s| s.parse::<u16>().ok())
-                        .filter(|&p| p > 0)
-                        .unwrap_or(HTTP_PORT);
-                    let stream_port = info
-                        .get_property_val_str("stream_port")
-                        .and_then(|s| s.parse::<u16>().ok())
-                        .filter(|&p| p > 0)
-                        .unwrap_or_else(|| {
-                            if is_rtsp && (raw_port == 0 || raw_port == HTTP_PORT) {
-                                8554
-                            } else if raw_port > 0 {
-                                raw_port
-                            } else if is_rtsp {
-                                8554
-                            } else {
-                                HTTP_PORT
-                            }
-                        });
+                    let (stream_port, control_port) = resolve_mdns_ports(
+                        &protocol,
+                        info.get_port(),
+                        info.get_property_val_str("stream_port"),
+                        info.get_property_val_str("control_port"),
+                    );
                     let source = info
                         .get_property_val_str("source")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && s.len() <= 64)
                         .unwrap_or("camera")
                         .to_ascii_lowercase();
                     let name = info
@@ -148,9 +164,13 @@ fn scan_mdns_blocking(
         }
         Ok(devices)
     })();
-    let shutdown_result = daemon.shutdown();
-    if let Err(error) = shutdown_result {
-        eprintln!("mDNS daemon shutdown reported an error: {error}");
+    match daemon.shutdown() {
+        Ok(rx) => {
+            let _ = rx.recv_timeout(Duration::from_millis(250));
+        }
+        Err(error) => {
+            eprintln!("mDNS daemon shutdown reported an error: {error}");
+        }
     }
     result
 }
@@ -173,7 +193,7 @@ fn default_route_ipv4() -> Result<Ipv4Addr, String> {
         .ok_or_else(|| "The default network adapter has no active IPv4 address".to_owned())
 }
 
-fn subnet_hosts(local_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
+pub(crate) fn subnet_hosts(local_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
     let octets = local_ip.octets();
     let hotspot = Ipv4Addr::new(192, 168, 43, 1);
     let mut hosts = Vec::with_capacity(254);
@@ -183,23 +203,23 @@ fn subnet_hosts(local_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
             hosts.push(ip);
         }
     }
-    hosts.insert(0, hotspot);
+    if local_ip != hotspot {
+        hosts.insert(0, hotspot);
+    }
     hosts
 }
 
-async fn probe_host(client: &reqwest::Client, ip: Ipv4Addr) -> Option<AwaDevice> {
-    let url = format!("http://{ip}:{HTTP_PORT}/features");
-    let response = client.get(url).send().await.ok()?;
-    if !response.status().is_success() {
+fn device_from_features(ip: Ipv4Addr, features: FeaturesResponse) -> Option<AwaDevice> {
+    features.resolutions.as_ref()?;
+    let protocol = features.stream_protocol?.trim().to_owned();
+    if protocol.is_empty() || protocol.len() > 64 {
         return None;
     }
-    let features: FeaturesResponse = response.json().await.ok()?;
-    if features.resolutions.is_none() {
-        return None;
-    }
-    let protocol = features.stream_protocol?;
     let is_rtsp = protocol.to_ascii_uppercase().contains("RTSP");
-    let control_port = features.server_port.unwrap_or(HTTP_PORT);
+    let control_port = features
+        .server_port
+        .filter(|&p| p > 0)
+        .unwrap_or(HTTP_PORT);
     let stream_port = if is_rtsp {
         features.rtsp_port.filter(|&p| p > 0).unwrap_or(8554)
     } else {
@@ -207,7 +227,10 @@ async fn probe_host(client: &reqwest::Client, ip: Ipv4Addr) -> Option<AwaDevice>
     };
     let source = features
         .input_source
-        .unwrap_or_else(|| "camera".to_owned())
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .unwrap_or("camera")
         .to_ascii_lowercase();
     Some(AwaDevice {
         name: format!("AwaCast ({ip})"),
@@ -220,13 +243,38 @@ async fn probe_host(client: &reqwest::Client, ip: Ipv4Addr) -> Option<AwaDevice>
     })
 }
 
+async fn probe_host(client: &reqwest::Client, ip: Ipv4Addr) -> Option<AwaDevice> {
+    let url = format!("http://{ip}:{HTTP_PORT}/features");
+    let mut response = client.get(url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_DISCOVERY_BODY_BYTES as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len().saturating_add(chunk.len()) > MAX_DISCOVERY_BODY_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let features: FeaturesResponse = serde_json::from_slice(&body).ok()?;
+    device_from_features(ip, features)
+}
+
 async fn scan_subnet_inner(
     generation: u64,
-    request_id: u64,
+    _request_id: u64,
 ) -> Result<Vec<AwaDevice>, String> {
     let local_ip = default_route_ipv4()?;
     let client = reqwest::Client::builder()
         .timeout(HTTP_PROBE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .map_err(|e| format!("Could not create HTTP discovery client: {e}"))?;
     let mut hosts = subnet_hosts(local_ip).into_iter();
@@ -234,12 +282,11 @@ async fn scan_subnet_inner(
     let mut seen = HashSet::new();
 
     // Probe the common Android hotspot address before the subnet sweep.
-    if !is_cancelled(generation) {
-        if let Some(hotspot) = hosts.next() {
-            if let Some(device) = probe_host(&client, hotspot).await {
-                let _ = add_device(&mut devices, &mut seen, device);
-            }
-        }
+    if !is_cancelled(generation)
+        && let Some(hotspot) = hosts.next()
+        && let Some(device) = probe_host(&client, hotspot).await
+    {
+        let _ = add_device(&mut devices, &mut seen, device);
     }
 
     let mut results = stream::iter(hosts.map(|ip| {
@@ -283,11 +330,12 @@ pub async fn discover_devices(request_id: u64) -> Result<Vec<AwaDevice>, String>
     };
     let mut seen: HashSet<String> = devices.iter().map(|d| d.ip.clone()).collect();
 
-    if devices.is_empty() && !is_cancelled(generation) {
-        if let Ok(found) = scan_subnet_inner(generation, request_id).await {
-            for device in found {
-                add_device(&mut devices, &mut seen, device);
-            }
+    if devices.is_empty()
+        && !is_cancelled(generation)
+        && let Ok(found) = scan_subnet_inner(generation, request_id).await
+    {
+        for device in found {
+            add_device(&mut devices, &mut seen, device);
         }
     }
 
