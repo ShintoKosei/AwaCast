@@ -22,6 +22,8 @@ extern "C" {
 
 extern uint64_t gettime_100ns(void);
 extern bool sleepto_100ns(uint64_t time_target);
+extern void *sleepto_create_timer(void);
+extern bool sleepto_100ns_interruptible(uint64_t time_target, void *stop_event, void *waitable_timer);
 
 #ifdef __cplusplus
 }
