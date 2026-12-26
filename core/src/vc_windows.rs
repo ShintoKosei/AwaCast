@@ -8,14 +8,19 @@
 
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use zune_jpeg::JpegDecoder;
 
 use crate::resources::resource_path;
 
-#[allow(non_snake_case, non_camel_case_types)]
+#[inline]
+fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 mod win32 {
     use std::ffi::c_void;
 
@@ -162,21 +167,33 @@ fn wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn gettime_100ns() -> u64 {
-    unsafe {
-        let mut freq: i64 = 1;
-        let mut now: i64 = 0;
+fn qpc_frequency() -> i64 {
+    static FREQ: OnceLock<i64> = OnceLock::new();
+    *FREQ.get_or_init(|| unsafe {
+        let mut freq: i64 = 0;
         win32::QueryPerformanceFrequency(&mut freq);
+        freq.max(0)
+    })
+}
+
+fn gettime_100ns() -> u64 {
+    let freq = qpc_frequency();
+    if freq <= 0 {
+        return 0;
+    }
+    unsafe {
+        let mut now: i64 = 0;
         win32::QueryPerformanceCounter(&mut now);
-        if freq <= 0 {
+        if now <= 0 {
             return 0;
         }
-        ((now as f64) * 10_000_000.0 / (freq as f64)) as u64
+        ((now as u128) * 10_000_000u128 / (freq as u128)) as u64
     }
 }
 
 fn is_windows_11_or_greater() -> bool {
-    unsafe {
+    static IS_WIN11: OnceLock<bool> = OnceLock::new();
+    *IS_WIN11.get_or_init(|| unsafe {
         let ntdll_name = wide_null("ntdll.dll");
         let ntdll = win32::GetModuleHandleW(ntdll_name.as_ptr());
         if ntdll.is_null() {
@@ -186,15 +203,17 @@ fn is_windows_11_or_greater() -> bool {
         if proc.is_null() {
             return false;
         }
-        let rtl_get_version: unsafe extern "system" fn(*mut win32::OSVERSIONINFOW) -> i32 =
-            std::mem::transmute(proc);
+        let rtl_get_version = std::mem::transmute::<
+            *mut std::ffi::c_void,
+            unsafe extern "system" fn(*mut win32::OSVERSIONINFOW) -> i32,
+        >(proc);
         let mut info = std::mem::zeroed::<win32::OSVERSIONINFOW>();
         info.dwOSVersionInfoSize = std::mem::size_of::<win32::OSVERSIONINFOW>() as u32;
         if rtl_get_version(&mut info) != 0 {
             return false;
         }
         info.dwMajorVersion > 10 || (info.dwMajorVersion == 10 && info.dwBuildNumber >= 22000)
-    }
+    })
 }
 
 // ============================================================================
@@ -471,7 +490,48 @@ impl VideoQueueWriter {
     }
 
     fn heartbeat(&self) -> u32 {
-        self.header().reserved[0].load(Ordering::Relaxed)
+        self.header().reserved[0].load(Ordering::Acquire)
+    }
+
+    /// Zero-copy slot write: invokes `writer(dst_y, dst_uv)` directly on the
+    /// next triple-buffer NV12 SHM slot and publishes it with Acquire/Release
+    /// ordering only when `writer` returns `true`.
+    fn write_nv12_in_place<F>(&mut self, timestamp_100ns: u64, writer: F) -> bool
+    where
+        F: FnOnce(&mut [u8], &mut [u8]) -> bool,
+    {
+        let cx = self.cx as usize;
+        let cy = self.cy as usize;
+        let y_len = cx * cy;
+        let uv_len = cx * (cy / 2);
+
+        let hdr = self.header();
+        let next_inc = hdr.write_idx.load(Ordering::Acquire).wrapping_add(1);
+        let slot = (next_inc as usize) % 3;
+        let off = self.offsets[slot];
+
+        let wrote = unsafe {
+            let dst_y_ptr = self.base.add(off + FRAME_HEADER_SIZE);
+            let dst_y = std::slice::from_raw_parts_mut(dst_y_ptr, y_len);
+            let dst_uv = std::slice::from_raw_parts_mut(dst_y_ptr.add(y_len), uv_len);
+            if !writer(dst_y, dst_uv) {
+                false
+            } else {
+                let ts_ptr = self.base.add(off) as *mut u64;
+                ptr::write_unaligned(ts_ptr, timestamp_100ns);
+                true
+            }
+        };
+
+        if !wrote {
+            return false;
+        }
+
+        hdr.write_idx.store(next_inc, Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        hdr.read_idx.store(next_inc, Ordering::Release);
+        hdr.state.store(SHARED_QUEUE_STATE_READY, Ordering::Release);
+        true
     }
 
     fn write_nv12(
@@ -485,59 +545,55 @@ impl VideoQueueWriter {
         let cx = self.cx as usize;
         let cy = self.cy as usize;
         let uv_h = cy / 2;
-        if y.len() < y_stride * cy || uv.len() < uv_stride * uv_h || y_stride < cx || uv_stride < cx
-        {
+        if cx == 0 || cy == 0 || y_stride < cx || uv_stride < cx {
+            return;
+        }
+        let Some(min_y) = y_stride.checked_mul(cy - 1).and_then(|v| v.checked_add(cx)) else {
+            return;
+        };
+        let Some(min_uv) = uv_stride
+            .checked_mul(uv_h - 1)
+            .and_then(|v| v.checked_add(cx))
+        else {
+            return;
+        };
+        if y.len() < min_y || uv.len() < min_uv {
             return;
         }
 
-        let hdr = self.header();
-        let inc = hdr.write_idx.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let slot = (inc as usize) % 3;
-        let off = self.offsets[slot];
-
-        unsafe {
-            let ts_ptr = self.base.add(off) as *mut u64;
-            ptr::write_unaligned(ts_ptr, timestamp_100ns);
-
-            let dst_y = self.base.add(off + FRAME_HEADER_SIZE);
-            let dst_uv = dst_y.add(cx * cy);
-
+        self.write_nv12_in_place(timestamp_100ns, |dst_y, dst_uv| {
             if y_stride == cx {
-                ptr::copy_nonoverlapping(y.as_ptr(), dst_y, cx * cy);
+                dst_y.copy_from_slice(&y[..cx * cy]);
             } else {
                 for row in 0..cy {
-                    ptr::copy_nonoverlapping(
-                        y.as_ptr().add(row * y_stride),
-                        dst_y.add(row * cx),
-                        cx,
-                    );
+                    let s = row * y_stride;
+                    let d = row * cx;
+                    dst_y[d..d + cx].copy_from_slice(&y[s..s + cx]);
                 }
             }
 
             if uv_stride == cx {
-                ptr::copy_nonoverlapping(uv.as_ptr(), dst_uv, cx * uv_h);
+                dst_uv.copy_from_slice(&uv[..cx * uv_h]);
             } else {
                 for row in 0..uv_h {
-                    ptr::copy_nonoverlapping(
-                        uv.as_ptr().add(row * uv_stride),
-                        dst_uv.add(row * cx),
-                        cx,
-                    );
+                    let s = row * uv_stride;
+                    let d = row * cx;
+                    dst_uv[d..d + cx].copy_from_slice(&uv[s..s + cx]);
                 }
             }
-        }
-
-        std::sync::atomic::fence(Ordering::Release);
-        hdr.read_idx.store(inc, Ordering::Release);
-        hdr.state.store(SHARED_QUEUE_STATE_READY, Ordering::Release);
+            true
+        });
     }
 
+    /// Writes a solid limited-range black NV12 standby frame (Y=16, UV=128)
+    /// directly into the next SHM slot with zero heap allocations and zero
+    /// intermediate buffer copies.
     fn write_standby(&mut self) {
-        let cx = self.cx as usize;
-        let cy = self.cy as usize;
-        let y = vec![16u8; cx * cy];
-        let uv = vec![128u8; cx * (cy / 2)];
-        self.write_nv12(&y, cx, &uv, cx, gettime_100ns());
+        self.write_nv12_in_place(gettime_100ns(), |dst_y, dst_uv| {
+            dst_y.fill(16u8);
+            dst_uv.fill(128u8);
+            true
+        });
     }
 }
 
@@ -561,6 +617,7 @@ struct MfVcamLib {
     is_supported_fn: unsafe extern "C" fn() -> i32,
     start_fn: unsafe extern "C" fn(*const u16) -> i32,
     stop_fn: unsafe extern "C" fn(),
+    started: bool,
 }
 
 unsafe impl Send for MfVcamLib {}
@@ -586,9 +643,18 @@ impl MfVcamLib {
             }
             Some(Self {
                 module,
-                is_supported_fn: std::mem::transmute(p_sup),
-                start_fn: std::mem::transmute(p_start),
-                stop_fn: std::mem::transmute(p_stop),
+                is_supported_fn: std::mem::transmute::<
+                    *mut std::ffi::c_void,
+                    unsafe extern "C" fn() -> i32,
+                >(p_sup),
+                start_fn: std::mem::transmute::<
+                    *mut std::ffi::c_void,
+                    unsafe extern "C" fn(*const u16) -> i32,
+                >(p_start),
+                stop_fn: std::mem::transmute::<*mut std::ffi::c_void, unsafe extern "C" fn()>(
+                    p_stop,
+                ),
+                started: false,
             })
         }
     }
@@ -597,28 +663,224 @@ impl MfVcamLib {
         unsafe { (self.is_supported_fn)() != 0 }
     }
 
-    fn start(&self, friendly_name: &str) -> Result<(), String> {
+    fn start(&mut self, friendly_name: &str) -> Result<(), String> {
         let wname = wide_null(friendly_name);
         let hr = unsafe { (self.start_fn)(wname.as_ptr()) };
         if hr == 0 {
+            self.started = true;
             Ok(())
         } else {
             Err(format!("MFCreateVirtualCamera failed (hr=0x{:08X})", hr as u32))
         }
     }
 
-    fn stop(&self) {
-        unsafe { (self.stop_fn)() };
+    fn stop(&mut self) {
+        if self.started {
+            self.started = false;
+            unsafe { (self.stop_fn)() };
+        }
     }
 }
 
 impl Drop for MfVcamLib {
     fn drop(&mut self) {
+        // Only invoke `awacast_mf_vcam_stop` when this handle actually started
+        // the MF virtual camera, so probing `is_supported()` can never tear down
+        // an already-running virtual camera instance.
         self.stop();
         unsafe {
             win32::FreeLibrary(self.module);
         }
     }
+}
+
+// ============================================================================
+// Bounded Frame Buffer Recycling Pool (Zero Steady-State Allocations)
+// ============================================================================
+const MAX_POOLED_BUFFERS: usize = 6;
+const MIN_POOLED_BUF_BYTES: usize = 4096;
+const MAX_POOLED_BUF_BYTES: usize = 32 * 1024 * 1024;
+
+struct FrameBufferPool {
+    active: AtomicBool,
+    buffers: Mutex<Vec<Vec<u8>>>,
+}
+
+impl FrameBufferPool {
+    const fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            buffers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take(&self, min_capacity: usize) -> Vec<u8> {
+        self.active.store(true, Ordering::Release);
+        let max_acceptable = min_capacity.saturating_mul(4).max(65_536);
+        let reused = {
+            let mut pool = lock_unpoison(&self.buffers);
+            let best_idx = pool
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.capacity() >= min_capacity && b.capacity() <= max_acceptable)
+                .min_by_key(|(_, b)| b.capacity())
+                .map(|(idx, _)| idx);
+            best_idx.map(|idx| pool.swap_remove(idx))
+        };
+        if let Some(mut buf) = reused {
+            buf.clear();
+            buf
+        } else {
+            Vec::with_capacity(min_capacity)
+        }
+    }
+
+    fn recycle(&self, mut buf: Vec<u8>) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let cap = buf.capacity();
+        if !(MIN_POOLED_BUF_BYTES..=MAX_POOLED_BUF_BYTES).contains(&cap) {
+            return;
+        }
+        buf.clear();
+        let excess = {
+            let mut pool = lock_unpoison(&self.buffers);
+            if pool.len() < MAX_POOLED_BUFFERS {
+                pool.push(buf);
+                None
+            } else {
+                Some(buf)
+            }
+        };
+        // Drop any rejected buffer outside the pool mutex.
+        drop(excess);
+    }
+
+    fn clear(&self) {
+        self.active.store(false, Ordering::Release);
+        let drained = std::mem::take(&mut *lock_unpoison(&self.buffers));
+        drop(drained);
+    }
+}
+
+static FRAME_BUFFER_POOL: FrameBufferPool = FrameBufferPool::new();
+
+fn recycle_incoming_frame(frame: IncomingFrame) {
+    match frame {
+        IncomingFrame::Nv12 { y, uv, .. } => {
+            FRAME_BUFFER_POOL.recycle(y);
+            FRAME_BUFFER_POOL.recycle(uv);
+        }
+        IncomingFrame::RawBgr { data, .. } => {
+            FRAME_BUFFER_POOL.recycle(data);
+        }
+        IncomingFrame::Jpeg(jpeg) => {
+            FRAME_BUFFER_POOL.recycle(jpeg);
+        }
+    }
+}
+
+/// Checks out a reusable byte buffer with at least `min_capacity` capacity
+/// from the virtual-camera frame pool (len == 0).
+pub fn take_pooled_buffer(min_capacity: usize) -> Vec<u8> {
+    FRAME_BUFFER_POOL.take(min_capacity)
+}
+
+/// Returns a byte buffer to the virtual-camera frame pool for reuse.
+pub fn recycle_buffer(buf: Vec<u8>) {
+    FRAME_BUFFER_POOL.active.store(true, Ordering::Release);
+    FRAME_BUFFER_POOL.recycle(buf);
+}
+
+/// Pooled zero-allocation steady-state helper for pushing NV12 planes into the
+/// virtual camera worker. Tightly packs padded FFmpeg strides into recycled
+/// buffers and hands them off without per-frame heap churn.
+pub fn push_nv12_planes(
+    y: &[u8],
+    y_stride: u32,
+    uv: &[u8],
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+) {
+    let w = width as usize;
+    let h = height as usize;
+    let ys = y_stride as usize;
+    let uvs = uv_stride as usize;
+    let uv_h = h / 2;
+    if w < 4 || h < 4 || ys < w || uvs < w {
+        return;
+    }
+    let Some(min_y) = ys.checked_mul(h - 1).and_then(|v| v.checked_add(w)) else {
+        return;
+    };
+    let Some(min_uv) = uvs.checked_mul(uv_h - 1).and_then(|v| v.checked_add(w)) else {
+        return;
+    };
+    if y.len() < min_y || uv.len() < min_uv {
+        return;
+    }
+
+    let mut y_buf = take_pooled_buffer(w * h);
+    if ys == w {
+        y_buf.extend_from_slice(&y[..w * h]);
+    } else {
+        for row in 0..h {
+            let off = row * ys;
+            y_buf.extend_from_slice(&y[off..off + w]);
+        }
+    }
+
+    let mut uv_buf = take_pooled_buffer(w * uv_h);
+    if uvs == w {
+        uv_buf.extend_from_slice(&uv[..w * uv_h]);
+    } else {
+        for row in 0..uv_h {
+            let off = row * uvs;
+            uv_buf.extend_from_slice(&uv[off..off + w]);
+        }
+    }
+
+    push_frame(IncomingFrame::Nv12 {
+        y: y_buf,
+        uv: uv_buf,
+        y_stride: width,
+        uv_stride: width,
+        width,
+        height,
+    });
+}
+
+/// Pooled zero-allocation steady-state helper for pushing tightly packed BGR24
+/// frames into the virtual camera worker.
+pub fn push_raw_bgr_slice(data: &[u8], width: u32, height: u32) {
+    let Some(needed) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(3))
+    else {
+        return;
+    };
+    if needed == 0 || data.len() < needed {
+        return;
+    }
+    let mut buf = take_pooled_buffer(needed);
+    buf.extend_from_slice(&data[..needed]);
+    push_frame(IncomingFrame::RawBgr {
+        data: buf,
+        width,
+        height,
+    });
+}
+
+/// Pooled helper for pushing encoded JPEG bytes into the virtual camera worker.
+pub fn push_jpeg_slice(jpeg: &[u8]) {
+    if jpeg.is_empty() {
+        return;
+    }
+    let mut buf = take_pooled_buffer(jpeg.len());
+    buf.extend_from_slice(jpeg);
+    push_frame(IncomingFrame::Jpeg(buf));
 }
 
 // ============================================================================
@@ -661,14 +923,17 @@ fn align4(value: u32) -> u32 {
 }
 
 pub fn win11_mf_supported() -> bool {
-    if !is_windows_11_or_greater() {
-        return false;
-    }
-    MfVcamLib::load().map(|l| l.is_supported()).unwrap_or(false)
+    static MF_SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *MF_SUPPORTED.get_or_init(|| {
+        if !is_windows_11_or_greater() {
+            return false;
+        }
+        MfVcamLib::load().map(|l| l.is_supported()).unwrap_or(false)
+    })
 }
 
 pub fn backend_mode_str() -> &'static str {
-    match BACKEND_MODE.load(Ordering::Relaxed) {
+    match BACKEND_MODE.load(Ordering::Acquire) {
         BACKEND_MODE_MF => "mf",
         BACKEND_MODE_DSHOW => "dshow",
         _ => "auto",
@@ -681,9 +946,9 @@ pub fn set_backend_mode(mode: &str) {
         "dshow" | "directshow" => BACKEND_MODE_DSHOW,
         _ => BACKEND_MODE_AUTO,
     };
-    let prev = BACKEND_MODE.swap(v, Ordering::SeqCst);
+    let prev = BACKEND_MODE.swap(v, Ordering::AcqRel);
     if prev != v && CAM_WANTED.load(Ordering::Acquire) {
-        let cfg_opt = *ACTIVE_CAM_CONFIG.lock().unwrap();
+        let cfg_opt = *lock_unpoison(&ACTIVE_CAM_CONFIG);
         if let Some(cfg) = cfg_opt {
             init_cam(
                 false,
@@ -718,31 +983,33 @@ pub struct CamStatus {
 }
 
 pub fn cam_status() -> CamStatus {
-    let config = *ACTIVE_CAM_CONFIG.lock().unwrap();
-    let active_backend = if CAM_RUNNING.load(Ordering::Acquire) {
-        if ACTIVE_BACKEND_IS_MF.load(Ordering::Relaxed) {
+    let config = *lock_unpoison(&ACTIVE_CAM_CONFIG);
+    let mf_supported = win11_mf_supported();
+    let running = CAM_RUNNING.load(Ordering::Acquire);
+    let active_backend = if running {
+        if ACTIVE_BACKEND_IS_MF.load(Ordering::Acquire) {
             "mf"
         } else {
             "dshow"
         }
-    } else if BACKEND_MODE.load(Ordering::Relaxed) == BACKEND_MODE_DSHOW {
+    } else if BACKEND_MODE.load(Ordering::Acquire) == BACKEND_MODE_DSHOW {
         "dshow"
-    } else if win11_mf_supported() {
+    } else if mf_supported {
         "mf"
     } else {
         "dshow"
     };
     CamStatus {
-        running: CAM_RUNNING.load(Ordering::Acquire),
-        connected: CAM_CLIENT_RAW.load(Ordering::Relaxed),
+        running,
+        connected: CAM_CLIENT_RAW.load(Ordering::Acquire),
         width: config.map_or(0, |c| c.width),
         height: config.map_or(0, |c| c.height),
         rotation: config.map_or(0, |c| c.rotation),
         fps: config.map_or(0.0, |c| c.fps_tenths as f32 / 10.0),
         backend: active_backend,
         backend_mode: backend_mode_str(),
-        win11_mf_supported: win11_mf_supported(),
-        error: CAM_CREATE_ERROR.lock().unwrap().clone(),
+        win11_mf_supported: mf_supported,
+        error: lock_unpoison(&CAM_CREATE_ERROR).clone(),
     }
 }
 
@@ -772,7 +1039,7 @@ static LATEST_FRAME: Mutex<Option<StampedFrame>> = Mutex::new(None);
 static FRAME_READY_CV: Condvar = Condvar::new();
 
 pub fn set_condvar_wakeup(enabled: bool) {
-    VC_CONDVAR_WAKEUP.store(enabled, Ordering::Relaxed);
+    VC_CONDVAR_WAKEUP.store(enabled, Ordering::Release);
     FRAME_READY_CV.notify_all();
 }
 
@@ -799,10 +1066,16 @@ pub fn is_cam_active() -> bool {
 
 pub fn set_cam_active(active: bool) {
     CAM_ACTIVE.store(active, Ordering::Release);
-    if !active {
-        *LATEST_FRAME.lock().unwrap() = None;
-    }
+    let dropped = if !active {
+        lock_unpoison(&LATEST_FRAME).take()
+    } else {
+        None
+    };
     FRAME_READY_CV.notify_one();
+    // Recycle/drop replaced frame buffers outside `LATEST_FRAME` lock.
+    if let Some(old) = dropped {
+        recycle_incoming_frame(old.frame);
+    }
 }
 
 pub fn cam_client_connected() -> bool {
@@ -810,74 +1083,143 @@ pub fn cam_client_connected() -> bool {
 }
 
 pub fn push_frame(frame: IncomingFrame) {
-    let mut slot = LATEST_FRAME.lock().unwrap();
-    if slot.is_some() {
-        VC_DROPPED_OVERWRITES.fetch_add(1, Ordering::Relaxed);
-    }
-    *slot = Some(StampedFrame {
+    let stamped = StampedFrame {
         frame,
         pushed_at: Instant::now(),
-    });
-    drop(slot);
-    if VC_CONDVAR_WAKEUP.load(Ordering::Relaxed) {
+    };
+    let replaced = {
+        let mut slot = lock_unpoison(&LATEST_FRAME);
+        slot.replace(stamped)
+    };
+    if replaced.is_some() {
+        VC_DROPPED_OVERWRITES.fetch_add(1, Ordering::Relaxed);
+    }
+    if VC_CONDVAR_WAKEUP.load(Ordering::Acquire) {
         FRAME_READY_CV.notify_one();
     }
+    // Recycle/deallocate overwritten frame buffers outside the mutex so
+    // large OS `VirtualFree` calls never block the vcam worker wakeup.
+    if let Some(old) = replaced {
+        recycle_incoming_frame(old.frame);
+    }
 }
 
-fn rgb_or_bgr_to_nv12(src: &[u8], width: usize, height: usize, is_bgr: bool) -> (Vec<u8>, Vec<u8>) {
-    let y_size = width * height;
-    let mut y_plane = vec![16u8; y_size];
-    let mut uv_plane = vec![128u8; width * (height / 2)];
-    if src.len() < y_size * 3 {
-        return (y_plane, uv_plane);
+/// Branchless, zero-allocation RGB24/BGR24 -> BT.601 limited-range NV12
+/// converter writing directly into caller-provided `dst_y` and `dst_uv` planes
+/// (e.g. mapped SHM slot slices). Supports arbitrary `src_stride >= width * 3`
+/// so cropped non-4-aligned JPEG frames require zero intermediate copies.
+fn rgb_or_bgr_to_nv12_into<const IS_BGR: bool>(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst_y: &mut [u8],
+    dst_uv: &mut [u8],
+) -> bool {
+    if width < 2 || height < 2 || (width & 1) != 0 || (height & 1) != 0 {
+        return false;
+    }
+    let Some(row_bytes) = width.checked_mul(3) else {
+        return false;
+    };
+    if src_stride < row_bytes {
+        return false;
+    }
+    let Some(min_src) = src_stride
+        .checked_mul(height - 1)
+        .and_then(|v| v.checked_add(row_bytes))
+    else {
+        return false;
+    };
+    let Some(y_size) = width.checked_mul(height) else {
+        return false;
+    };
+    let uv_h = height / 2;
+    let uv_size = width * uv_h;
+    if src.len() < min_src || dst_y.len() < y_size || dst_uv.len() < uv_size {
+        return false;
     }
 
-    for row in 0..height {
-        let src_row = &src[row * width * 3..(row + 1) * width * 3];
-        let y_row = &mut y_plane[row * width..(row + 1) * width];
-        for col in 0..width {
-            let p = col * 3;
-            let (r, g, b) = if is_bgr {
-                (src_row[p + 2] as i32, src_row[p + 1] as i32, src_row[p] as i32)
+    for row_pair in 0..uv_h {
+        let even_row = row_pair * 2;
+        let odd_row = even_row + 1;
+
+        let src_even = &src[even_row * src_stride..even_row * src_stride + row_bytes];
+        let y_even = &mut dst_y[even_row * width..(even_row + 1) * width];
+        let uv_row = &mut dst_uv[row_pair * width..(row_pair + 1) * width];
+
+        let mut col = 0usize;
+        let mut p = 0usize;
+        while col < width {
+            let (r0, g0, b0) = if IS_BGR {
+                (src_even[p + 2] as i32, src_even[p + 1] as i32, src_even[p] as i32)
             } else {
-                (src_row[p] as i32, src_row[p + 1] as i32, src_row[p + 2] as i32)
+                (src_even[p] as i32, src_even[p + 1] as i32, src_even[p + 2] as i32)
             };
-            let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            y_row[col] = y.clamp(0, 255) as u8;
-            if (row & 1) == 0 && (col & 1) == 0 {
-                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                let uv_idx = (row / 2) * width + col;
-                uv_plane[uv_idx] = u.clamp(0, 255) as u8;
-                uv_plane[uv_idx + 1] = v.clamp(0, 255) as u8;
-            }
+            y_even[col] = (((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16).clamp(0, 255) as u8;
+            let u = ((-38 * r0 - 74 * g0 + 112 * b0 + 128) >> 8) + 128;
+            let v = ((112 * r0 - 94 * g0 - 18 * b0 + 128) >> 8) + 128;
+            uv_row[col] = u.clamp(0, 255) as u8;
+            uv_row[col + 1] = v.clamp(0, 255) as u8;
+
+            let p1 = p + 3;
+            let (r1, g1, b1) = if IS_BGR {
+                (src_even[p1 + 2] as i32, src_even[p1 + 1] as i32, src_even[p1] as i32)
+            } else {
+                (src_even[p1] as i32, src_even[p1 + 1] as i32, src_even[p1 + 2] as i32)
+            };
+            y_even[col + 1] =
+                (((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16).clamp(0, 255) as u8;
+
+            col += 2;
+            p += 6;
+        }
+
+        let src_odd = &src[odd_row * src_stride..odd_row * src_stride + row_bytes];
+        let y_odd = &mut dst_y[odd_row * width..(odd_row + 1) * width];
+        let mut col = 0usize;
+        let mut p = 0usize;
+        while col < width {
+            let (r, g, b) = if IS_BGR {
+                (src_odd[p + 2] as i32, src_odd[p + 1] as i32, src_odd[p] as i32)
+            } else {
+                (src_odd[p] as i32, src_odd[p + 1] as i32, src_odd[p + 2] as i32)
+            };
+            y_odd[col] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+            col += 1;
+            p += 3;
         }
     }
-    (y_plane, uv_plane)
+
+    true
 }
 
-fn decode_jpeg_to_nv12(jpeg: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u32, u32)> {
+/// Decodes a JPEG into a reusable RGB scratch buffer (zero steady-state
+/// allocations) and returns `(aligned_w, aligned_h, src_stride)`.
+fn decode_jpeg_into_scratch(jpeg: &[u8], rgb_scratch: &mut Vec<u8>) -> Option<(u32, u32, usize)> {
     let mut decoder = JpegDecoder::new(jpeg);
-    let rgb = decoder.decode().ok()?;
+    decoder.decode_headers().ok()?;
     let info = decoder.info()?;
-    let w = align4(info.width as u32) as usize;
-    let h = align4(info.height as u32) as usize;
-    if w == 0 || h == 0 || rgb.len() < (info.width as usize) * (info.height as usize) * 3 {
+    let out_size = decoder.output_buffer_size()?;
+    let src_w = info.width as usize;
+    let src_h = info.height as usize;
+    if src_w < 4 || src_h < 4 {
         return None;
     }
-    if w == info.width as usize && h == info.height as usize {
-        let (y, uv) = rgb_or_bgr_to_nv12(&rgb, w, h, false);
-        Some((y, uv, w as u32, h as u32))
-    } else {
-        let mut cropped = vec![0u8; w * h * 3];
-        let src_stride = (info.width as usize) * 3;
-        for row in 0..h {
-            cropped[row * w * 3..(row + 1) * w * 3]
-                .copy_from_slice(&rgb[row * src_stride..row * src_stride + w * 3]);
-        }
-        let (y, uv) = rgb_or_bgr_to_nv12(&cropped, w, h, false);
-        Some((y, uv, w as u32, h as u32))
+    let min_rgb = src_w.checked_mul(src_h)?.checked_mul(3)?;
+    if out_size < min_rgb || out_size > 128 * 1024 * 1024 {
+        return None;
     }
+    if rgb_scratch.len() < out_size {
+        rgb_scratch.resize(out_size, 0);
+    }
+    decoder.decode_into(&mut rgb_scratch[..out_size]).ok()?;
+    let w = align4(info.width as u32);
+    let h = align4(info.height as u32);
+    if (w as usize) > src_w || (h as usize) > src_h {
+        return None;
+    }
+    Some((w, h, src_w * 3))
 }
 
 pub fn init_cam(
@@ -887,7 +1229,7 @@ pub fn init_cam(
     rotation: Option<u32>,
     fps: Option<f32>,
 ) {
-    let _guard = CAM_LIFECYCLE.lock().unwrap();
+    let _guard = lock_unpoison(&CAM_LIFECYCLE);
     let width = align4(width);
     let height = align4(height);
     let rotation = rotation.unwrap_or(0) % 360;
@@ -904,60 +1246,97 @@ pub fn init_cam(
         CAM_WANTED.store(false, Ordering::Release);
         CAM_RUNNING.store(false, Ordering::Release);
         FRAME_READY_CV.notify_all();
-        if let Some(handle) = CAM_THREAD.lock().unwrap().take() {
+        // Always drop `CAM_THREAD` mutex BEFORE blocking on `handle.join()`.
+        let old_handle = lock_unpoison(&CAM_THREAD).take();
+        if let Some(handle) = old_handle {
             let _ = handle.join();
         }
-        *ACTIVE_CAM_CONFIG.lock().unwrap() = None;
-        CAM_CLIENT_CONNECTED.store(false, Ordering::Relaxed);
-        CAM_CLIENT_RAW.store(false, Ordering::Relaxed);
-        ACTIVE_BACKEND_IS_MF.store(false, Ordering::Relaxed);
+        *lock_unpoison(&ACTIVE_CAM_CONFIG) = None;
+        let stale = lock_unpoison(&LATEST_FRAME).take();
+        drop(stale);
+        FRAME_BUFFER_POOL.clear();
+        CAM_CLIENT_CONNECTED.store(false, Ordering::Release);
+        CAM_CLIENT_RAW.store(false, Ordering::Release);
+        ACTIVE_BACKEND_IS_MF.store(false, Ordering::Release);
         return;
     }
 
-    let same_cfg = *ACTIVE_CAM_CONFIG.lock().unwrap() == Some(new_cfg);
+    let same_cfg = *lock_unpoison(&ACTIVE_CAM_CONFIG) == Some(new_cfg);
     if same_cfg && CAM_RUNNING.load(Ordering::Acquire) {
         return;
     }
 
     CAM_RUNNING.store(false, Ordering::Release);
     FRAME_READY_CV.notify_all();
-    if let Some(handle) = CAM_THREAD.lock().unwrap().take() {
+    let old_handle = lock_unpoison(&CAM_THREAD).take();
+    if let Some(handle) = old_handle {
         let _ = handle.join();
     }
 
     CAM_WANTED.store(true, Ordering::Release);
-    *ACTIVE_CAM_CONFIG.lock().unwrap() = Some(new_cfg);
-    *CAM_CREATE_ERROR.lock().unwrap() = None;
+    *lock_unpoison(&ACTIVE_CAM_CONFIG) = Some(new_cfg);
+    *lock_unpoison(&CAM_CREATE_ERROR) = None;
 
     let interval_100ns = (10_000_000.0 / (fps_val as f64)).round() as u64;
-    let handle = thread::Builder::new()
+    match thread::Builder::new()
         .name("awacast-vcam".into())
         .spawn(move || run_vcam_worker(width, height, interval_100ns))
-        .expect("spawn awacast-vcam thread");
-    *CAM_THREAD.lock().unwrap() = Some(handle);
+    {
+        Ok(handle) => {
+            *lock_unpoison(&CAM_THREAD) = Some(handle);
+        }
+        Err(err) => {
+            CAM_WANTED.store(false, Ordering::Release);
+            CAM_RUNNING.store(false, Ordering::Release);
+            *lock_unpoison(&CAM_CREATE_ERROR) = Some(format!("failed to spawn vcam thread: {err}"));
+        }
+    }
+}
+
+fn ensure_writer_dimensions(
+    writer: &mut Option<VideoQueueWriter>,
+    target_w: u32,
+    target_h: u32,
+    interval_100ns: u64,
+    last_hb: &mut u32,
+) -> Result<(), String> {
+    let need_recreate = writer
+        .as_ref()
+        .map(|w| target_w != w.cx || target_h != w.cy)
+        .unwrap_or(true);
+    if need_recreate {
+        *writer = None;
+        let nw = VideoQueueWriter::create(target_w, target_h, interval_100ns)?;
+        *last_hb = nw.heartbeat();
+        *writer = Some(nw);
+    }
+    Ok(())
 }
 
 fn run_vcam_worker(init_w: u32, init_h: u32, interval_100ns: u64) {
-    let mut writer: Option<VideoQueueWriter> = match VideoQueueWriter::create(init_w, init_h, interval_100ns) {
-        Ok(w) => Some(w),
-        Err(e) => {
-            *CAM_CREATE_ERROR.lock().unwrap() = Some(e);
-            CAM_RUNNING.store(false, Ordering::Release);
-            return;
-        }
-    };
-    writer.as_mut().unwrap().write_standby();
+    let mut writer: Option<VideoQueueWriter> =
+        match VideoQueueWriter::create(init_w, init_h, interval_100ns) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                *lock_unpoison(&CAM_CREATE_ERROR) = Some(e);
+                CAM_RUNNING.store(false, Ordering::Release);
+                return;
+            }
+        };
+    if let Some(w_mut) = writer.as_mut() {
+        w_mut.write_standby();
+    }
 
-    let mode = BACKEND_MODE.load(Ordering::Relaxed);
+    let mode = BACKEND_MODE.load(Ordering::Acquire);
     let want_mf =
         mode == BACKEND_MODE_MF || (mode == BACKEND_MODE_AUTO && is_windows_11_or_greater());
     let mut mf_lib: Option<MfVcamLib> = None;
     if want_mf {
-        if let Some(lib) = MfVcamLib::load() {
+        if let Some(mut lib) = MfVcamLib::load() {
             if lib.is_supported() {
                 match lib.start("AwaCast Virtual Camera") {
                     Ok(()) => {
-                        ACTIVE_BACKEND_IS_MF.store(true, Ordering::Relaxed);
+                        ACTIVE_BACKEND_IS_MF.store(true, Ordering::Release);
                         mf_lib = Some(lib);
                         println!("vcam: started Windows 11 Media Foundation virtual camera (NV12)");
                     }
@@ -965,37 +1344,38 @@ fn run_vcam_worker(init_w: u32, init_h: u32, interval_100ns: u64) {
                         println!(
                             "vcam: MF virtual camera start failed ({err}) — falling back to DirectShow"
                         );
-                        ACTIVE_BACKEND_IS_MF.store(false, Ordering::Relaxed);
+                        ACTIVE_BACKEND_IS_MF.store(false, Ordering::Release);
                     }
                 }
             } else {
-                ACTIVE_BACKEND_IS_MF.store(false, Ordering::Relaxed);
+                ACTIVE_BACKEND_IS_MF.store(false, Ordering::Release);
             }
         } else {
-            ACTIVE_BACKEND_IS_MF.store(false, Ordering::Relaxed);
+            ACTIVE_BACKEND_IS_MF.store(false, Ordering::Release);
         }
     } else {
-        ACTIVE_BACKEND_IS_MF.store(false, Ordering::Relaxed);
+        ACTIVE_BACKEND_IS_MF.store(false, Ordering::Release);
     }
 
     CAM_RUNNING.store(true, Ordering::Release);
-    let mut last_hb = writer.as_ref().unwrap().heartbeat();
+    let mut last_hb = writer.as_ref().map_or(0, VideoQueueWriter::heartbeat);
     let mut last_hb_change = Instant::now() - CONSUMER_HOLD;
     let mut last_real_frame = Instant::now() - REAL_FRAME_STALE_AFTER;
+    let mut jpeg_rgb_scratch: Vec<u8> = Vec::new();
 
     while CAM_RUNNING.load(Ordering::Acquire) {
         let item = {
-            let mut slot = LATEST_FRAME.lock().unwrap();
+            let mut slot = lock_unpoison(&LATEST_FRAME);
             if slot.is_none() {
-                if VC_CONDVAR_WAKEUP.load(Ordering::Relaxed) {
+                if VC_CONDVAR_WAKEUP.load(Ordering::Acquire) {
                     let (g, _) = FRAME_READY_CV
                         .wait_timeout(slot, Duration::from_millis(33))
-                        .unwrap();
+                        .unwrap_or_else(|e| e.into_inner());
                     slot = g;
                 } else {
                     drop(slot);
                     thread::sleep(Duration::from_millis(5));
-                    slot = LATEST_FRAME.lock().unwrap();
+                    slot = lock_unpoison(&LATEST_FRAME);
                 }
             }
             slot.take()
@@ -1008,8 +1388,8 @@ fn run_vcam_worker(init_w: u32, init_h: u32, interval_100ns: u64) {
             last_hb_change = Instant::now();
         }
         let connected = last_hb_change.elapsed() <= CONSUMER_HOLD;
-        CAM_CLIENT_RAW.store(connected, Ordering::Relaxed);
-        CAM_CLIENT_CONNECTED.store(connected, Ordering::Relaxed);
+        CAM_CLIENT_RAW.store(connected, Ordering::Release);
+        CAM_CLIENT_CONNECTED.store(connected, Ordering::Release);
 
         if let Some(stamped) = item {
             let handoff_ms = stamped.pushed_at.elapsed().as_secs_f32() * 1000.0;
@@ -1026,24 +1406,15 @@ fn run_vcam_worker(init_w: u32, init_h: u32, interval_100ns: u64) {
                 } => {
                     let aw = align4(width);
                     let ah = align4(height);
-                    let need_recreate = writer
-                        .as_ref()
-                        .map(|w| aw != w.cx || ah != w.cy)
-                        .unwrap_or(true);
-                    if aw >= 16 && ah >= 16 && need_recreate {
-                        writer = None;
-                        match VideoQueueWriter::create(aw, ah, interval_100ns) {
-                            Ok(nw) => {
-                                last_hb = nw.heartbeat();
-                                writer = Some(nw);
-                            }
-                            Err(e) => {
-                                *CAM_CREATE_ERROR.lock().unwrap() = Some(e);
-                                break;
-                            }
-                        }
-                    }
                     if aw >= 16 && ah >= 16 {
+                        if let Err(e) =
+                            ensure_writer_dimensions(&mut writer, aw, ah, interval_100ns, &mut last_hb)
+                        {
+                            *lock_unpoison(&CAM_CREATE_ERROR) = Some(e);
+                            FRAME_BUFFER_POOL.recycle(y);
+                            FRAME_BUFFER_POOL.recycle(uv);
+                            break;
+                        }
                         if let Some(w_mut) = writer.as_mut() {
                             w_mut.write_nv12(
                                 &y,
@@ -1055,27 +1426,37 @@ fn run_vcam_worker(init_w: u32, init_h: u32, interval_100ns: u64) {
                             last_real_frame = Instant::now();
                         }
                     }
+                    FRAME_BUFFER_POOL.recycle(y);
+                    FRAME_BUFFER_POOL.recycle(uv);
                 }
                 IncomingFrame::Jpeg(jpeg) => {
-                    if let Some((y, uv, w, h)) = decode_jpeg_to_nv12(&jpeg) {
-                        let need_recreate = writer
-                            .as_ref()
-                            .map(|wr| w != wr.cx || h != wr.cy)
-                            .unwrap_or(true);
-                        if need_recreate {
-                            writer = None;
-                            if let Ok(nw) = VideoQueueWriter::create(w, h, interval_100ns) {
-                                last_hb = nw.heartbeat();
-                                writer = Some(nw);
-                            } else {
-                                break;
-                            }
+                    if let Some((w, h, src_stride)) =
+                        decode_jpeg_into_scratch(&jpeg, &mut jpeg_rgb_scratch)
+                    {
+                        if let Err(e) =
+                            ensure_writer_dimensions(&mut writer, w, h, interval_100ns, &mut last_hb)
+                        {
+                            *lock_unpoison(&CAM_CREATE_ERROR) = Some(e);
+                            FRAME_BUFFER_POOL.recycle(jpeg);
+                            break;
                         }
                         if let Some(w_mut) = writer.as_mut() {
-                            w_mut.write_nv12(&y, w as usize, &uv, w as usize, gettime_100ns());
-                            last_real_frame = Instant::now();
+                            let rgb = &jpeg_rgb_scratch;
+                            if w_mut.write_nv12_in_place(gettime_100ns(), |dst_y, dst_uv| {
+                                rgb_or_bgr_to_nv12_into::<false>(
+                                    rgb,
+                                    src_stride,
+                                    w as usize,
+                                    h as usize,
+                                    dst_y,
+                                    dst_uv,
+                                )
+                            }) {
+                                last_real_frame = Instant::now();
+                            }
                         }
                     }
+                    FRAME_BUFFER_POOL.recycle(jpeg);
                 }
                 IncomingFrame::RawBgr {
                     data,
@@ -1084,40 +1465,47 @@ fn run_vcam_worker(init_w: u32, init_h: u32, interval_100ns: u64) {
                 } => {
                     let aw = align4(width);
                     let ah = align4(height);
-                    if aw >= 16 && ah >= 16 && data.len() >= (aw as usize) * (ah as usize) * 3 {
-                        let need_recreate = writer
-                            .as_ref()
-                            .map(|wr| aw != wr.cx || ah != wr.cy)
-                            .unwrap_or(true);
-                        if need_recreate {
-                            writer = None;
-                            if let Ok(nw) = VideoQueueWriter::create(aw, ah, interval_100ns) {
-                                last_hb = nw.heartbeat();
-                                writer = Some(nw);
-                            } else {
-                                break;
+                    let min_bgr = (aw as usize).saturating_mul(ah as usize).saturating_mul(3);
+                    if aw >= 16 && ah >= 16 && data.len() >= min_bgr {
+                        if let Err(e) =
+                            ensure_writer_dimensions(&mut writer, aw, ah, interval_100ns, &mut last_hb)
+                        {
+                            *lock_unpoison(&CAM_CREATE_ERROR) = Some(e);
+                            FRAME_BUFFER_POOL.recycle(data);
+                            break;
+                        }
+                        if let Some(w_mut) = writer.as_mut() {
+                            let bgr_stride = (aw as usize) * 3;
+                            if w_mut.write_nv12_in_place(gettime_100ns(), |dst_y, dst_uv| {
+                                rgb_or_bgr_to_nv12_into::<true>(
+                                    &data,
+                                    bgr_stride,
+                                    aw as usize,
+                                    ah as usize,
+                                    dst_y,
+                                    dst_uv,
+                                )
+                            }) {
+                                last_real_frame = Instant::now();
                             }
                         }
-                        let (y, uv) = rgb_or_bgr_to_nv12(&data, aw as usize, ah as usize, true);
-                        if let Some(w_mut) = writer.as_mut() {
-                            w_mut.write_nv12(&y, aw as usize, &uv, aw as usize, gettime_100ns());
-                            last_real_frame = Instant::now();
-                        }
                     }
+                    FRAME_BUFFER_POOL.recycle(data);
                 }
             }
-        } else if last_real_frame.elapsed() > REAL_FRAME_STALE_AFTER {
-            if let Some(w_mut) = writer.as_mut() {
-                w_mut.write_standby();
-            }
+        } else if last_real_frame.elapsed() > REAL_FRAME_STALE_AFTER
+            && let Some(w_mut) = writer.as_mut()
+        {
+            w_mut.write_standby();
         }
     }
 
+    CAM_RUNNING.store(false, Ordering::Release);
     drop(mf_lib);
     drop(writer);
-    ACTIVE_BACKEND_IS_MF.store(false, Ordering::Relaxed);
-    CAM_CLIENT_RAW.store(false, Ordering::Relaxed);
-    CAM_CLIENT_CONNECTED.store(false, Ordering::Relaxed);
+    ACTIVE_BACKEND_IS_MF.store(false, Ordering::Release);
+    CAM_CLIENT_RAW.store(false, Ordering::Release);
+    CAM_CLIENT_CONNECTED.store(false, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -1184,27 +1572,292 @@ mod tests {
         }
     }
 
+    static LATEST_FRAME_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Reference pre-optimization RGB/BGR -> NV12 converter for equivalence & benchmark.
+    fn legacy_rgb_or_bgr_to_nv12(
+        src: &[u8],
+        width: usize,
+        height: usize,
+        is_bgr: bool,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let y_size = width * height;
+        let mut y_plane = vec![16u8; y_size];
+        let mut uv_plane = vec![128u8; width * (height / 2)];
+        if src.len() < y_size * 3 {
+            return (y_plane, uv_plane);
+        }
+        for row in 0..height {
+            let src_row = &src[row * width * 3..(row + 1) * width * 3];
+            let y_row = &mut y_plane[row * width..(row + 1) * width];
+            for (col, y_slot) in y_row.iter_mut().enumerate() {
+                let p = col * 3;
+                let (r, g, b) = if is_bgr {
+                    (src_row[p + 2] as i32, src_row[p + 1] as i32, src_row[p] as i32)
+                } else {
+                    (src_row[p] as i32, src_row[p + 1] as i32, src_row[p + 2] as i32)
+                };
+                let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+                *y_slot = y.clamp(0, 255) as u8;
+                if (row & 1) == 0 && (col & 1) == 0 {
+                    let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                    let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                    let uv_idx = (row / 2) * width + col;
+                    uv_plane[uv_idx] = u.clamp(0, 255) as u8;
+                    uv_plane[uv_idx + 1] = v.clamp(0, 255) as u8;
+                }
+            }
+        }
+        (y_plane, uv_plane)
+    }
+
+    #[test]
+    fn nv12_write_standby_direct_fills_exact_nv12_black_planes() {
+        let queue_name = unique_test_queue_name();
+        let mut q = VideoQueueWriter::create_named(&queue_name, 64, 36, 333_333)
+            .expect("create standby test queue");
+        q.write_standby();
+        assert_eq!(q.header().state.load(Ordering::Acquire), SHARED_QUEUE_STATE_READY);
+        assert_eq!(q.header().read_idx.load(Ordering::Acquire), 1);
+
+        let slot = (q.header().read_idx.load(Ordering::Acquire) as usize) % 3;
+        let off = q.offsets[slot];
+        unsafe {
+            let y_ptr = q.base.add(off + FRAME_HEADER_SIZE);
+            let y_slice = std::slice::from_raw_parts(y_ptr, 64 * 36);
+            let uv_slice = std::slice::from_raw_parts(y_ptr.add(64 * 36), 64 * 18);
+            assert!(y_slice.iter().all(|&b| b == 16));
+            assert!(uv_slice.iter().all(|&b| b == 128));
+        }
+    }
+
+    #[test]
+    fn rgb_and_bgr_to_nv12_into_matches_legacy_bit_for_bit() {
+        let (w, h) = (64usize, 36usize);
+        let tight: Vec<u8> = (0..w * h * 3).map(|i| ((i * 31) % 256) as u8).collect();
+        let pad_stride = w * 3 + 15;
+        let mut padded = vec![0xEEu8; pad_stride * h];
+        for row in 0..h {
+            padded[row * pad_stride..row * pad_stride + w * 3]
+                .copy_from_slice(&tight[row * w * 3..(row + 1) * w * 3]);
+        }
+
+        for &(is_bgr, label) in &[(false, "RGB"), (true, "BGR")] {
+            let (ref_y, ref_uv) = legacy_rgb_or_bgr_to_nv12(&tight, w, h, is_bgr);
+            let mut opt_y = vec![0u8; w * h];
+            let mut opt_uv = vec![0u8; w * (h / 2)];
+            let ok = if is_bgr {
+                rgb_or_bgr_to_nv12_into::<true>(&padded, pad_stride, w, h, &mut opt_y, &mut opt_uv)
+            } else {
+                rgb_or_bgr_to_nv12_into::<false>(&padded, pad_stride, w, h, &mut opt_y, &mut opt_uv)
+            };
+            assert!(ok);
+            assert_eq!(opt_y, ref_y, "Y plane mismatch for {label}");
+            assert_eq!(opt_uv, ref_uv, "UV plane mismatch for {label}");
+        }
+    }
+
+    #[test]
+    fn push_nv12_planes_packs_padded_stride_and_recycles_overwritten_frame() {
+        let _serial = lock_unpoison(&LATEST_FRAME_TEST_LOCK);
+        *lock_unpoison(&LATEST_FRAME) = None;
+        FRAME_BUFFER_POOL.clear();
+
+        let (w, h) = (64usize, 36usize);
+        let y_stride = w + 16;
+        let uv_stride = w + 8;
+        let mut y_src = vec![0xFFu8; y_stride * h];
+        let mut uv_src = vec![0xEEu8; uv_stride * (h / 2)];
+        for row in 0..h {
+            y_src[row * y_stride..row * y_stride + w].fill((row as u8).wrapping_add(16));
+        }
+        for row in 0..(h / 2) {
+            uv_src[row * uv_stride..row * uv_stride + w].fill(128);
+        }
+
+        // Push first frame (populates LATEST_FRAME).
+        push_nv12_planes(&y_src, y_stride as u32, &uv_src, uv_stride as u32, w as u32, h as u32);
+        // Push second frame (overwrites first -> recycles first's Y & UV buffers outside lock).
+        push_nv12_planes(&y_src, y_stride as u32, &uv_src, uv_stride as u32, w as u32, h as u32);
+
+        let latest = lock_unpoison(&LATEST_FRAME).take().expect("latest frame present");
+        match latest.frame {
+            IncomingFrame::Nv12 {
+                y,
+                uv,
+                y_stride: ys,
+                uv_stride: uvs,
+                width,
+                height,
+            } => {
+                assert_eq!((width, height, ys, uvs), (64, 36, 64, 64));
+                assert_eq!(y.len(), w * h);
+                assert_eq!(uv.len(), w * (h / 2));
+                for row in 0..h {
+                    assert!(y[row * w..(row + 1) * w]
+                        .iter()
+                        .all(|&b| b == (row as u8).wrapping_add(16)));
+                }
+                assert!(uv.iter().all(|&b| b == 128));
+                FRAME_BUFFER_POOL.recycle(y);
+                FRAME_BUFFER_POOL.recycle(uv);
+            }
+            _ => panic!("expected Nv12 frame"),
+        }
+
+        FRAME_BUFFER_POOL.clear();
+    }
+
+    #[test]
+    fn frame_buffer_pool_recycles_without_reallocating() {
+        let pool = FrameBufferPool::new();
+        let mut y0 = pool.take(1920 * 1080);
+        y0.resize(1920 * 1080, 16);
+        let y_ptr = y0.as_ptr();
+        let y_cap = y0.capacity();
+        pool.recycle(y0);
+
+        let y1 = pool.take(1920 * 1080);
+        assert_eq!(y1.len(), 0);
+        assert_eq!(y1.as_ptr(), y_ptr, "expected recycled buffer allocation pointer");
+        assert_eq!(y1.capacity(), y_cap);
+        pool.recycle(y1);
+        pool.clear();
+    }
+
+    #[test]
+    fn lock_unpoison_recovers_after_panic() {
+        let m = std::sync::Arc::new(Mutex::new(42u32));
+        let m2 = std::sync::Arc::clone(&m);
+        let _ = thread::spawn(move || {
+            let mut g = m2.lock().unwrap();
+            *g = 99;
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(*lock_unpoison(&m), 99);
+    }
+
+    #[test]
+    fn bench_vcam_1080p_standby_bgr_and_pool_before_vs_after() {
+        let (w, h) = (1920u32, 1080u32);
+        let queue_name = unique_test_queue_name();
+        let mut q = VideoQueueWriter::create_named(&queue_name, w, h, 166_667)
+            .expect("create 1080p benchmark queue");
+
+        // 1. Standby tick: legacy vec![16; cx*cy] + vec![128; cx*cy/2] vs direct in-place SHM fill
+        let standby_iters = 20;
+        let t0 = Instant::now();
+        for _ in 0..standby_iters {
+            let y = vec![16u8; (w as usize) * (h as usize)];
+            let uv = vec![128u8; (w as usize) * ((h as usize) / 2)];
+            q.write_nv12(&y, w as usize, &uv, w as usize, gettime_100ns());
+        }
+        let standby_legacy_ms = t0.elapsed().as_secs_f64() * 1000.0 / standby_iters as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..standby_iters {
+            q.write_standby();
+        }
+        let standby_opt_ms = t1.elapsed().as_secs_f64() * 1000.0 / standby_iters as f64;
+        println!(
+            "[bench vcam standby 1080p] legacy_alloc_copy={standby_legacy_ms:.3}ms/tick (3.11 MB/tick alloc) direct_shm_fill={standby_opt_ms:.3}ms/tick (0 B alloc) speedup={:.2}x",
+            standby_legacy_ms / standby_opt_ms.max(1e-6)
+        );
+
+        // 2. BGR24 -> NV12 + SHM write: legacy alloc+convert+copy vs direct-to-SHM branchless convert
+        let bgr: Vec<u8> = (0..(w as usize) * (h as usize) * 3)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let conv_iters = 6;
+        let t2 = Instant::now();
+        for _ in 0..conv_iters {
+            let (y, uv) = legacy_rgb_or_bgr_to_nv12(&bgr, w as usize, h as usize, true);
+            q.write_nv12(&y, w as usize, &uv, w as usize, gettime_100ns());
+        }
+        let bgr_legacy_ms = t2.elapsed().as_secs_f64() * 1000.0 / conv_iters as f64;
+
+        let t3 = Instant::now();
+        for _ in 0..conv_iters {
+            assert!(q.write_nv12_in_place(gettime_100ns(), |dst_y, dst_uv| {
+                rgb_or_bgr_to_nv12_into::<true>(
+                    &bgr,
+                    (w as usize) * 3,
+                    w as usize,
+                    h as usize,
+                    dst_y,
+                    dst_uv,
+                )
+            }));
+        }
+        let bgr_opt_ms = t3.elapsed().as_secs_f64() * 1000.0 / conv_iters as f64;
+        println!(
+            "[bench vcam BGR->NV12+SHM 1080p] legacy_alloc_copy={bgr_legacy_ms:.3}ms/frame (3.11 MB/frame alloc) direct_in_place={bgr_opt_ms:.3}ms/frame (0 B alloc) speedup={:.2}x",
+            bgr_legacy_ms / bgr_opt_ms.max(1e-6)
+        );
+
+        // 3. NV12 frame handoff allocation churn: unpooled to_vec() vs pooled FrameBufferPool
+        let y_src = vec![120u8; (w as usize) * (h as usize)];
+        let uv_src = vec![128u8; (w as usize) * ((h as usize) / 2)];
+        let pool_iters = 30;
+        let t4 = Instant::now();
+        for _ in 0..pool_iters {
+            let y_copy = y_src.to_vec();
+            let uv_copy = uv_src.to_vec();
+            std::hint::black_box((&y_copy, &uv_copy));
+            drop(y_copy);
+            drop(uv_copy);
+        }
+        let unpooled_ms = t4.elapsed().as_secs_f64() * 1000.0 / pool_iters as f64;
+
+        let pool = FrameBufferPool::new();
+        // Warm 1 Y + 1 UV slot
+        let wy = pool.take(y_src.len());
+        let wuv = pool.take(uv_src.len());
+        pool.recycle(wy);
+        pool.recycle(wuv);
+
+        let t5 = Instant::now();
+        for _ in 0..pool_iters {
+            let mut y_buf = pool.take(y_src.len());
+            y_buf.extend_from_slice(&y_src);
+            let mut uv_buf = pool.take(uv_src.len());
+            uv_buf.extend_from_slice(&uv_src);
+            std::hint::black_box((&y_buf, &uv_buf));
+            pool.recycle(y_buf);
+            pool.recycle(uv_buf);
+        }
+        let pooled_ms = t5.elapsed().as_secs_f64() * 1000.0 / pool_iters as f64;
+        pool.clear();
+        println!(
+            "[bench vcam NV12 handoff 1080p] unpooled_to_vec={unpooled_ms:.3}ms/frame (3.11 MB/frame heap churn) pooled_recycle={pooled_ms:.3}ms/frame (0 B steady-state alloc) speedup={:.2}x",
+            unpooled_ms / pooled_ms.max(1e-6)
+        );
+    }
+
     #[test]
     fn bench_vc_handoff_polling_vs_condvar() {
+        let _serial = lock_unpoison(&LATEST_FRAME_TEST_LOCK);
         for (label, use_cv) in [("legacy_5ms_poll", false), ("condvar_wakeup", true)] {
             set_condvar_wakeup(use_cv);
-            *LATEST_FRAME.lock().unwrap() = None;
+            *lock_unpoison(&LATEST_FRAME) = None;
             let running = std::sync::Arc::new(AtomicBool::new(true));
             let r2 = running.clone();
             let consumer = thread::spawn(move || {
                 let mut latencies = Vec::with_capacity(30);
-                while r2.load(Ordering::Relaxed) || LATEST_FRAME.lock().unwrap().is_some() {
+                while r2.load(Ordering::Relaxed) || lock_unpoison(&LATEST_FRAME).is_some() {
                     let item = if use_cv {
-                        let mut g = LATEST_FRAME.lock().unwrap();
+                        let mut g = lock_unpoison(&LATEST_FRAME);
                         if g.is_none() {
                             g = FRAME_READY_CV
                                 .wait_timeout(g, Duration::from_millis(20))
-                                .unwrap()
+                                .unwrap_or_else(|e| e.into_inner())
                                 .0;
                         }
                         g.take()
                     } else {
-                        let v = LATEST_FRAME.lock().unwrap().take();
+                        let v = lock_unpoison(&LATEST_FRAME).take();
                         if v.is_none() {
                             thread::sleep(Duration::from_millis(5));
                         }
