@@ -69,8 +69,8 @@ flowchart LR
         MjpegRx -->|"JPEG 帧"| VcamW
         MjpegRx -->|"RGBA 预览"| ShmW
         FFmpeg -->|"av_frame_clone 零拷贝引用"| ShmW
-        FFmpeg -->|"NV12 平面"| VcamW
-        FFmpeg -->|"重采样 f32 PCM"| Wasapi
+        FFmpeg -->|"NV12 平面直推 (push_nv12_planes + 对象池)"| VcamW
+        FFmpeg -->|"ne_f32 零拷贝切片 (push_ne_f32_bytes)"| Wasapi
         Probe -.->|"min-RTT / Encode ms"| API
     end
 
@@ -390,20 +390,18 @@ sequenceDiagram
 
 以下 7 项建议涉及**跨模块契约变更、二进制 SHM ABI 升级、GPU 驱动管线重构或移动端代码改动**，在本轮审计中为严格保护 ABI 稳定性与文件域边界而**刻意未自动修改**，建议按优先级分阶段规划演进。
 
-### 3.1 [P0 · 极低成本立即可落] 在 `sender.rs` 接入 Track 2 预留的零拷贝热路径入口
+### 3.1 [已完成 · 已合入主干] 在 `sender.rs` 接入 Track 2 零拷贝热路径入口
 
-- **背景与原因**：Track 2 已在 `vc_windows.rs` 和 `audio.rs` 中以 100% 向后兼容方式新增了对象池直推接口，但因文件域锁限制未跨轨修改 `sender.rs`。当前 `sender.rs` 的 NV12 虚拟摄像头投递路径（约 1080p60 时每帧 3.11 MB，合 **186 MB/s** 堆分配周转）与音频重采样拷贝仍走旧的 `to_vec()` + 字节循环路径。
-- **建议改动（~10 行）**：
-  1. 在 `core/src/sender.rs` 的 `run_rtsp` NV12 分支，将 `push_frame(IncomingFrame::Nv12 { y: y_plane[..y_bytes].to_vec(), uv: uv_plane[..uv_bytes].to_vec(), ... })` 替换为：
-     ```rust
-     crate::vc::push_nv12_planes(y_plane, y_stride, uv_plane, uv_stride, width, height);
-     ```
-  2. 在 `core/src/sender.rs` 的音频重采样分支（主路与伴音路），将 `pcm_scratch` 逐 4 字节拷贝 + `player.push_samples(&pcm_scratch, av_delta_ms)` 替换为：
-     ```rust
-     player.push_ne_f32_bytes(&raw[..byte_len], av_delta_ms);
-     ```
-     （FFmpeg 音频帧缓冲默认 32 字节对齐，可直接零拷贝切片入环）。
-- **权衡**：改动极小、零 ABI 风险，可立即释放 Track 2 基准中测得的 **4.91×** NV12 交接加速与 0 B 稳态堆周转红利。
+- **落地状态**：**已完成接线与集成回归验证**（本节保留架构演进脉络并记录最终热路径数据流）。
+- **最终视频 NV12 热路径数据流**：
+  1. `sender.rs` 新增 `nv12_planes_from_video_frame` / `push_video_frame_nv12_to_vcam`，绕过 `ffmpeg-next` 对空/零步幅帧会 panic 的 `stride()`/`data()` 封装，直接校验原始 `AVFrame` 指针、正 `linesize` 与末尾有效像素边界 `(h - 1) * stride + row_bytes`（兼容 `apply_cropping` 指针偏移与 `linesize > width` 行填充）。
+  2. `run_rtsp` 在解码像素格式为 `AV_PIX_FMT_NV12` 时直接调用 `vc::push_nv12_planes`；`push_nv12_planes` 在归还/复用 `FrameBufferPool` 池化缓冲的同时，一次性剥离行填充并将奇数或非 4/16 对齐裁剪分辨率（如 `854×480`、`65×37`、`1919×1079`）无损对齐至 `align4` 偶数色度边界，防止 UV 越界、绿边渗漏与二次逐行拷贝，使下游 `VideoQueueWriter::write_nv12` 恒定命中单次连续 `copy_from_slice` 快路径；非 NV12 软解回退（如 `YUV420P`）先经 `SwsSlot` 转至 4 对齐 `NV12` 后同样复用 `push_video_frame_nv12_to_vcam` 池化投递，彻底消除 `186 MB/s @ 1080p60` 的 `.to_vec()` 堆周转。
+  3. 同步加固 `ShmPreviewWorker` 1:1 NV12→RGBA 快路径，补齐偶数宽度与紧致末行长度校验（奇数宽自动走 `sws_scale` RGBA 回退），确保虚拟摄像头与桌面端预览纹理同时开启时共享只读 `AVFrame` 零借用冲突、零边缘脏像素。
+- **最终音频 `ne_f32` 热路径数据流**：
+  1. 抽离 `PackedF32AudioResampler` 与 `packed_f32_bytes_from_audio_frame`，统一接管 `run_rtsp` 与 `run_companion_rtsp_audio` 两条音频链路并彻底删除中间 `pcm_scratch: Vec<f32>`。
+  2. 解码产物若已为匹配输出采样率与声道布局的 packed `AV_SAMPLE_FMT_FLT`（`ne_f32`），直接跳过 `SwrContext` 零重采样直推 `AudioPlayer::push_ne_f32_bytes`；对 planar（如 Opus/AAC `FLTP`）、非匹配采样率/声道或 `S16`/`S32` PCM 显式走 `SwrContext` 转成 packed `F32` 后再直推，同时拦截 `nb_samples == 0` / `linesize[0] == 0` 防止 `ffmpeg-next` panic，并在输出设备切换、禁用音频或断流重连时即时释放 WASAPI 并重置 `SwrContext`。
+  3. `AudioPlayer::push_ne_f32_bytes`（经 `decode_or_borrow_ne_f32_samples`）按整声道帧长 `channels * 4` 裁剪残缺尾字节：4 字节对齐切片经 `align_to::<f32>()` 零拷贝入环，非对齐输入自动回退至复用 `byte_decode_scratch` 逐 4 字节安全解码，杜绝未对齐指针强转 UB 与 L/R 声道错位。
+- **集成回归覆盖**：新增 `vc_windows`、`audio` 与 `sender` 回归测试，覆盖 `linesize > width`（`0x00` 绿边投毒）+ 奇数/非 16 对齐 NV12 跨 SHM 实测与预览并发共存、对齐/非对齐（`+1..+3`）/残缺尾部 `ne_f32` 字节直推、Planar `FLTP` 交错转换与中途采样率/声道切换，以及高频并发 `start/stop` 压测。
 
 ### 3.2 [P1 · 核心性能跃迁] 端到端 D3D11 / DXGI 共享纹理零拷贝管线
 
