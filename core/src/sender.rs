@@ -11,13 +11,70 @@ use ff::packet::Mut as _;
 use serde::{Deserialize, Serialize};
 use std::ffi::{c_int, c_void, CString};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Bounded exponential backoff shared across protocol reconnect loops.
+#[derive(Clone, Debug)]
+pub(crate) struct ExponentialBackoff {
+    initial: Duration,
+    max: Duration,
+    current: Duration,
+    attempts: u32,
+}
+
+impl ExponentialBackoff {
+    pub(crate) fn new(initial: Duration, max: Duration) -> Self {
+        let initial = initial.max(Duration::from_millis(1));
+        let max = max.max(initial);
+        Self {
+            initial,
+            max,
+            current: initial,
+            attempts: 0,
+        }
+    }
+
+    pub(crate) fn next_delay(&mut self) -> Duration {
+        let delay = self.current.min(self.max);
+        self.attempts = self.attempts.saturating_add(1);
+        self.current = self.current.saturating_mul(2).min(self.max);
+        delay
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.current = self.initial;
+        self.attempts = 0;
+    }
+
+    pub(crate) fn attempts(&self) -> u32 {
+        self.attempts
+    }
+}
+
+/// Sleeps for up to `duration` in short slices, waking promptly when `should_continue()` turns false.
+pub(crate) fn sleep_interruptible(duration: Duration, should_continue: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if !should_continue() {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+}
 
 pub type PreviewSink = watch::Sender<Arc<Vec<u8>>>;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -32,6 +89,8 @@ const STATE_IDLE: u8 = 0;
 const STATE_CONNECTING: u8 = 1;
 const STATE_STREAMING: u8 = 2;
 const STATE_STOPPING: u8 = 3;
+static SENDER_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+static SENDER_STOP_CV: Condvar = Condvar::new();
 static SENDER_STATE: AtomicU8 = AtomicU8::new(STATE_IDLE);
 static LAST_ERROR_CODE: Mutex<String> = Mutex::new(String::new());
 static LAST_ERROR_DETAIL: Mutex<String> = Mutex::new(String::new());
@@ -59,26 +118,26 @@ pub fn sender_session_id() -> u64 {
 }
 
 pub fn sender_error_code() -> String {
-    LAST_ERROR_CODE.lock().unwrap().clone()
+    lock_unpoisoned(&LAST_ERROR_CODE).clone()
 }
 
 pub fn sender_error_detail() -> String {
-    LAST_ERROR_DETAIL.lock().unwrap().clone()
+    lock_unpoisoned(&LAST_ERROR_DETAIL).clone()
 }
 
 fn set_sender_error(code: impl Into<String>, detail: impl Into<String>) {
     let c = code.into();
     let d = detail.into();
-    *LAST_ERROR_CODE.lock().unwrap() = c;
-    *LAST_ERROR_DETAIL.lock().unwrap() = d.clone();
+    *lock_unpoisoned(&LAST_ERROR_CODE) = c;
+    *lock_unpoisoned(&LAST_ERROR_DETAIL) = d.clone();
     if !d.is_empty() {
         set_sender_end_reason(d);
     }
 }
 
 fn clear_sender_error() {
-    LAST_ERROR_CODE.lock().unwrap().clear();
-    LAST_ERROR_DETAIL.lock().unwrap().clear();
+    lock_unpoisoned(&LAST_ERROR_CODE).clear();
+    lock_unpoisoned(&LAST_ERROR_DETAIL).clear();
 }
 
 fn clear_preview_and_metrics() {
@@ -92,7 +151,7 @@ fn clear_preview_and_metrics() {
     TIMED_FRAMES.store(0, Ordering::Relaxed);
     LATENCY_US.store(0, Ordering::Relaxed);
     LATENCY_FRAMES.store(0, Ordering::Relaxed);
-    *LAST_METRICS_SAMPLE.lock().unwrap() = None;
+    *lock_unpoisoned(&LAST_METRICS_SAMPLE) = None;
 }
 
 #[inline]
@@ -306,7 +365,7 @@ pub fn sender_latency_stats() -> LatencyStats {
         buffer_ms,
         decode_pipeline_ms,
         low_latency_mode: LOW_LATENCY_MODE.load(Ordering::Acquire),
-        transport: LAT_ACTIVE_TRANSPORT.lock().unwrap().clone(),
+        transport: lock_unpoisoned(&LAT_ACTIVE_TRANSPORT).clone(),
         rtsp_open_ms: f32::from_bits(LAT_RTSP_OPEN_MS_BITS.load(Ordering::Relaxed)),
         first_frame_ms: f32::from_bits(LAT_FIRST_FRAME_MS_BITS.load(Ordering::Relaxed)),
         decode_ms,
@@ -316,7 +375,7 @@ pub fn sender_latency_stats() -> LatencyStats {
         inter_frame_ms: f32::from_bits(LAT_INTER_FRAME_MS_BITS.load(Ordering::Relaxed)),
         jitter_ms,
         dropped_frames: LAT_DROPPED_FRAMES.load(Ordering::Relaxed)
-            + vc_dropped_overwrites(),
+            .saturating_add(vc_dropped_overwrites()),
     }
 }
 
@@ -338,7 +397,7 @@ fn reset_latency_stats() {
     LAT_ENCODE_VALID.store(false, Ordering::Release);
     LAT_TRANSPORT_VALID.store(false, Ordering::Release);
     LAT_DROPPED_FRAMES.store(0, Ordering::Relaxed);
-    *LAT_ACTIVE_TRANSPORT.lock().unwrap() = String::new();
+    *lock_unpoisoned(&LAT_ACTIVE_TRANSPORT) = String::new();
     reset_vc_latency_stats();
 }
 
@@ -352,13 +411,18 @@ fn reset_vc_latency_stats() {}
 /// Exponentially weighted store, so a single slow frame does not make the
 /// overlay jump around. The weight is tuned for a ~1 s window at 60 fps.
 fn ema_store(slot: &AtomicU32, sample: f32) {
+    if !sample.is_finite() {
+        return;
+    }
     let previous = f32::from_bits(slot.load(Ordering::Relaxed));
     let next = if previous.is_finite() && previous > 0.0 {
         previous * 0.94 + sample * 0.06
     } else {
         sample
     };
-    slot.store(next.to_bits(), Ordering::Relaxed);
+    if next.is_finite() {
+        slot.store(next.to_bits(), Ordering::Relaxed);
+    }
 }
 
 /// How the RTSP connection should be opened for this URL.
@@ -372,7 +436,11 @@ struct RtspLatencyOptions {
 impl RtspLatencyOptions {
     fn from_globals(url: &str) -> Self {
         let low_lat = LOW_LATENCY_MODE.load(Ordering::Acquire);
-        let is_loopback = url.contains("127.0.0.1") || url.contains("localhost");
+        let is_loopback = extract_url_host(url).is_some_and(|host| {
+            host == "127.0.0.1"
+                || host.eq_ignore_ascii_case("localhost")
+                || host == "[::1]"
+        });
         let pref = RTSP_TRANSPORT_PREF.load(Ordering::Acquire);
         let transport = if is_loopback {
             // adb forward only supports TCP.
@@ -491,7 +559,7 @@ pub struct SenderStats {
 
 pub fn sender_stats() -> SenderStats {
     let client_cpu_percent = current_cpu_snapshot().and_then(|current| {
-        let mut previous = LAST_CPU_SNAPSHOT.lock().unwrap();
+        let mut previous = lock_unpoisoned(&LAST_CPU_SNAPSHOT);
         let result = previous.and_then(|old| {
             let total_delta = current.total.saturating_sub(old.total);
             let busy_delta = current.busy.saturating_sub(old.busy);
@@ -511,10 +579,10 @@ pub fn sender_stats() -> SenderStats {
             let timed = TIMED_FRAMES.load(Ordering::Relaxed);
             let latency_us = LATENCY_US.load(Ordering::Relaxed);
             let latency_frames = LATENCY_FRAMES.load(Ordering::Relaxed);
-            let mut previous = LAST_METRICS_SAMPLE.lock().unwrap();
+            let mut previous = lock_unpoisoned(&LAST_METRICS_SAMPLE);
             let rates = previous.and_then(|old| {
                 let seconds = now.duration_since(old.at).as_secs_f32();
-                (seconds > 0.0).then(|| {
+                (seconds.is_finite() && seconds > 1e-6).then(|| {
                     let timed_delta = timed.saturating_sub(old.timed_frames).max(1) as f32;
                     let latency_delta = latency_frames.saturating_sub(old.latency_frames);
                     (
@@ -544,7 +612,7 @@ pub fn sender_stats() -> SenderStats {
                 (Some(fps), Some(mbps), Some(dec), Some(proc), lat)
             })
         } else {
-            *LAST_METRICS_SAMPLE.lock().unwrap() = None;
+            *lock_unpoisoned(&LAST_METRICS_SAMPLE) = None;
             (None, None, None, None, None)
         };
 
@@ -649,7 +717,7 @@ pub fn sender_decoder_mode() -> String {
 }
 
 pub fn sender_last_end_reason() -> String {
-    LAST_SENDER_END_REASON.lock().unwrap().clone()
+    lock_unpoisoned(&LAST_SENDER_END_REASON).clone()
 }
 
 pub fn sender_stream_size() -> Option<(u32, u32)> {
@@ -659,14 +727,15 @@ pub fn sender_stream_size() -> Option<(u32, u32)> {
 }
 
 fn set_sender_end_reason(reason: impl Into<String>) {
-    *LAST_SENDER_END_REASON.lock().unwrap() = reason.into();
+    *lock_unpoisoned(&LAST_SENDER_END_REASON) = reason.into();
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
+    let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as u64
+        .as_millis();
+    u64::try_from(ms).unwrap_or(u64::MAX)
 }
 
 /// Ensures sender state is always cleared for this session even if a worker exits early or panics,
@@ -675,6 +744,7 @@ struct SenderRunGuard(u64);
 
 impl Drop for SenderRunGuard {
     fn drop(&mut self) {
+        let _lifecycle = lock_unpoisoned(&SENDER_LIFECYCLE_LOCK);
         if SENDER_SESSION_GEN.load(Ordering::Acquire) == self.0 {
             RTSP_IO_DEADLINE_MS.store(0, Ordering::Relaxed);
             clear_preview_and_metrics();
@@ -682,11 +752,12 @@ impl Drop for SenderRunGuard {
             SENDER_STOPPING.store(false, Ordering::Release);
             SENDER_STATE.store(STATE_IDLE, Ordering::Release);
             DECODER_MODE.store(DECODER_NONE, Ordering::Release);
+            SENDER_STOP_CV.notify_all();
         }
     }
 }
 
-static mut HW_PIX_FMT: ffi::AVPixelFormat = ffi::AVPixelFormat::AV_PIX_FMT_NONE;
+static HW_PIX_FMT: AtomicI32 = AtomicI32::new(ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32);
 
 struct UiFrame {
     rgb_data: Vec<u8>,
@@ -707,7 +778,7 @@ fn preview_can_accept() -> bool {
     if !PREVIEW_ENABLED.load(Ordering::Acquire) {
         return false;
     }
-    let mut slots = PREVIEW_OUTSTANDING.lock().unwrap();
+    let mut slots = lock_unpoisoned(&PREVIEW_OUTSTANDING);
     let in_flight = preview_in_flight(&slots);
     if in_flight > 0 {
         let last_sent = PREVIEW_LAST_SENT_MS.load(Ordering::Relaxed);
@@ -730,7 +801,7 @@ fn send_preview_frame(channel: &PreviewSink, jpeg: &[u8]) {
 }
 
 fn release_preview_frame(frame_id: u32) {
-    let mut slots = PREVIEW_OUTSTANDING.lock().unwrap();
+    let mut slots = lock_unpoisoned(&PREVIEW_OUTSTANDING);
     if let Some(slot) = slots.iter_mut().find(|id| **id == frame_id) {
         *slot = 0;
     }
@@ -750,7 +821,7 @@ pub fn refresh_preview_channel() {
         NEXT_PREVIEW_FRAME_ID.load(Ordering::Acquire),
         Ordering::Release,
     );
-    PREVIEW_OUTSTANDING.lock().unwrap().fill(0);
+    lock_unpoisoned(&PREVIEW_OUTSTANDING).fill(0);
     PREVIEW_LAST_SENT_MS.store(0, Ordering::Release);
 }
 
@@ -789,8 +860,9 @@ struct PreviewEncoder {
 
 impl PreviewEncoder {
     fn new(width: u32, height: u32) -> Option<Self> {
-        let (width, height) = (width as i32, height as i32);
-        if width <= 0 || height <= 0 {
+        let width = i32::try_from(width).ok()?;
+        let height = i32::try_from(height).ok()?;
+        if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
             return None;
         }
         // 4:2:0 subsamples both axes, so it needs even dimensions. Anything
@@ -818,7 +890,7 @@ impl PreviewEncoder {
             (*ctx).global_quality = PREVIEW_QSCALE * FF_QP2LAMBDA;
             (*ctx).flags |= ffi::AV_CODEC_FLAG_QSCALE as i32;
             (*ctx).thread_count = PREVIEW_ENCODER_THREADS;
-            (*ctx).thread_type = ffi::FF_THREAD_SLICE as i32;
+            (*ctx).thread_type = ffi::FF_THREAD_SLICE;
             if ffi::avcodec_open2(ctx, codec, ptr::null_mut()) < 0 {
                 let mut ctx = ctx;
                 ffi::avcodec_free_context(&mut ctx);
@@ -890,7 +962,10 @@ impl PreviewEncoder {
         // A frame smaller than one row per line cannot be converted; the caller
         // hands us whatever the sws context produced, which is well formed, but
         // a resolution change mid-session can race the rebuild.
-        if stride as i32 <= 0 || rgb.len() < stride as usize * self.height as usize {
+        let stride_i32 = i32::try_from(stride).ok()?;
+        let height_usize = usize::try_from(self.height).ok()?;
+        let min_bytes = (stride as usize).checked_mul(height_usize)?;
+        if stride_i32 <= 0 || rgb.len() < min_bytes {
             return None;
         }
         unsafe {
@@ -900,7 +975,7 @@ impl PreviewEncoder {
                 return None;
             }
             let data = [rgb.as_ptr(), ptr::null(), ptr::null(), ptr::null()];
-            let lines = [stride as i32, 0, 0, 0];
+            let lines = [stride_i32, 0, 0, 0];
             ffi::sws_scale(
                 self.sws,
                 data.as_ptr(),
@@ -916,10 +991,11 @@ impl PreviewEncoder {
             }
             self.out.clear();
             while ffi::avcodec_receive_packet(self.ctx, self.packet) == 0 {
-                let size = (*self.packet).size as usize;
-                if size > 0 {
+                let raw_size = (*self.packet).size;
+                let data_ptr = (*self.packet).data;
+                if raw_size > 0 && !data_ptr.is_null() {
                     self.out
-                        .extend_from_slice(std::slice::from_raw_parts((*self.packet).data, size));
+                        .extend_from_slice(std::slice::from_raw_parts(data_ptr, raw_size as usize));
                 }
                 ffi::av_packet_unref(self.packet);
             }
@@ -955,46 +1031,54 @@ fn preview_interval_elapsed(last_emit_ms: u64, now_ms: u64) -> bool {
     last_emit_ms == 0 || now_ms.saturating_sub(last_emit_ms) >= PREVIEW_MIN_INTERVAL_MS
 }
 
-fn spawn_ui_encoder(channel: PreviewSink) -> SyncSender<UiFrame> {
+fn spawn_ui_encoder(channel: PreviewSink) -> Option<SyncSender<UiFrame>> {
     let (tx, rx) = sync_channel::<UiFrame>(1);
 
-    thread::spawn(move || {
-        // Rebuilt only when the capture size changes: an mjpeg context cannot
-        // be resized, and switching resolution is rare.
-        let mut encoder: Option<PreviewEncoder> = None;
-        let mut encoder_size = (0u32, 0u32);
-        let mut last_preview_ms: u64 = 0;
+    let spawn_res = thread::Builder::new()
+        .name("sender-ui-jpeg".to_string())
+        .spawn(move || {
+            // Rebuilt only when the capture size changes: an mjpeg context cannot
+            // be resized, and switching resolution is rare.
+            let mut encoder: Option<PreviewEncoder> = None;
+            let mut encoder_size = (0u32, 0u32);
+            let mut last_preview_ms: u64 = 0;
 
-        while let Ok(frame) = rx.recv() {
-            if !preview_shm::has_mjpeg_subscribers() {
-                continue;
-            }
-            let now = now_ms();
-            if !preview_interval_elapsed(last_preview_ms, now) || !preview_can_accept() {
-                continue;
-            }
+            while let Ok(frame) = rx.recv() {
+                if !preview_shm::has_mjpeg_subscribers() {
+                    continue;
+                }
+                let now = now_ms();
+                if !preview_interval_elapsed(last_preview_ms, now) || !preview_can_accept() {
+                    continue;
+                }
 
-            if encoder_size != (frame.width, frame.height) {
-                encoder = PreviewEncoder::new(frame.width, frame.height);
-                encoder_size = (frame.width, frame.height);
-                if encoder.is_none() {
-                    println!(
-                        "sender: no preview encoder for {}x{}",
-                        frame.width, frame.height
-                    );
+                if encoder_size != (frame.width, frame.height) {
+                    encoder = PreviewEncoder::new(frame.width, frame.height);
+                    encoder_size = (frame.width, frame.height);
+                    if encoder.is_none() {
+                        println!(
+                            "sender: no preview encoder for {}x{}",
+                            frame.width, frame.height
+                        );
+                    }
+                }
+                let Some(encoder) = encoder.as_mut() else {
+                    continue;
+                };
+                if let Some(jpeg) = encoder.encode(&frame.rgb_data, frame.stride) {
+                    last_preview_ms = now;
+                    send_preview_frame(&channel, jpeg);
                 }
             }
-            let Some(encoder) = encoder.as_mut() else {
-                continue;
-            };
-            if let Some(jpeg) = encoder.encode(&frame.rgb_data, frame.stride) {
-                last_preview_ms = now;
-                send_preview_frame(&channel, jpeg);
-            }
-        }
-    });
+        });
 
-    tx
+    match spawn_res {
+        Ok(_) => Some(tx),
+        Err(err) => {
+            eprintln!("sender: failed to spawn preview JPEG thread: {err}");
+            None
+        }
+    }
 }
 
 /// Reference-counted FFmpeg `AVFrame` wrapper safe to move across threads.
@@ -1038,113 +1122,144 @@ struct ShmPreviewWorker {
 }
 
 impl ShmPreviewWorker {
-    fn spawn() -> Self {
+    fn spawn() -> Option<Self> {
         let state = Arc::new(ShmWorkerState {
             latest: Mutex::new(None),
             cv: Condvar::new(),
             closed: AtomicBool::new(false),
         });
         let worker_state = Arc::clone(&state);
-        let handle = thread::spawn(move || {
-            let mut sws_shm: Option<SwsSlot> = None;
-            loop {
-                let frame = {
-                    let mut guard = worker_state.latest.lock().unwrap();
-                    while guard.is_none() && !worker_state.closed.load(Ordering::Acquire) {
-                        guard = worker_state.cv.wait(guard).unwrap();
-                    }
-                    if worker_state.closed.load(Ordering::Acquire) && guard.is_none() {
-                        break;
-                    }
-                    guard.take()
-                };
-                let Some(frame) = frame else {
-                    continue;
-                };
-                let av = unsafe { &*frame.0 };
-                let width = av.width.max(0) as u32;
-                let height = av.height.max(0) as u32;
-                if width == 0 || height == 0 {
-                    continue;
-                }
-                let (shm_w, shm_h) = preview_shm::fit_preview_dimensions(width, height);
-                let pix_fmt = unsafe { std::mem::transmute::<c_int, ffi::AVPixelFormat>(av.format) };
-
-                // Fast path: 1:1 NV12 -> RGBA32 parallel converter directly into SHM slot.
-                if pix_fmt == ffi::AVPixelFormat::AV_PIX_FMT_NV12
-                    && shm_w == width
-                    && shm_h == height
-                    && !av.data[0].is_null()
-                    && !av.data[1].is_null()
-                    && av.linesize[0] > 0
-                    && av.linesize[1] > 0
-                {
-                    let y_stride = av.linesize[0] as usize;
-                    let uv_stride = av.linesize[1] as usize;
-                    let y_len = y_stride * (height as usize);
-                    let uv_len = uv_stride * ((height as usize) / 2);
-                    let ok = preview_shm::publish_rgba_in_place(shm_w, shm_h, |dst_ptr, dst_stride| unsafe {
-                        let y_slice = std::slice::from_raw_parts(av.data[0], y_len);
-                        let uv_slice = std::slice::from_raw_parts(av.data[1], uv_len);
-                        let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, dst_stride * (shm_h as usize));
-                        preview_shm::convert_nv12_to_rgba_parallel(
-                            y_slice,
-                            y_stride,
-                            uv_slice,
-                            uv_stride,
-                            width as usize,
-                            height as usize,
-                            dst_slice,
-                        )
-                    });
-                    if ok {
+        let handle = match thread::Builder::new()
+            .name("sender-shm-preview".to_string())
+            .spawn(move || {
+                let mut sws_shm: Option<SwsSlot> = None;
+                loop {
+                    let frame = {
+                        let mut guard = lock_unpoisoned(&worker_state.latest);
+                        while guard.is_none() && !worker_state.closed.load(Ordering::Acquire) {
+                            guard = worker_state
+                                .cv
+                                .wait(guard)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        if worker_state.closed.load(Ordering::Acquire) && guard.is_none() {
+                            break;
+                        }
+                        guard.take()
+                    };
+                    let Some(frame) = frame else {
+                        continue;
+                    };
+                    let av = unsafe { &*frame.0 };
+                    let width = av.width.max(0) as u32;
+                    let height = av.height.max(0) as u32;
+                    if width == 0 || height == 0 || av.format < 0 {
                         continue;
                     }
-                }
+                    let (shm_w, shm_h) = preview_shm::fit_preview_dimensions(width, height);
+                    if shm_w == 0 || shm_h == 0 {
+                        continue;
+                    }
 
-                // Fallback path: FFmpeg sws_scale directly into SHM slot (handles YUV420P, 4K scale, etc.).
-                let ff_fmt = ff::format::Pixel::from(pix_fmt);
-                match SwsSlot::ensure(
-                    &mut sws_shm,
-                    ff_fmt,
-                    width,
-                    height,
-                    ff::format::Pixel::RGBA,
-                    shm_w,
-                    shm_h,
-                ) {
-                    Ok(sws) => {
-                        let ok = preview_shm::publish_rgba_in_place(shm_w, shm_h, |dst_ptr, dst_stride| unsafe {
-                            let dst_data: [*mut u8; 4] =
-                                [dst_ptr, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()];
-                            let dst_linesize: [c_int; 4] = [dst_stride as c_int, 0, 0, 0];
-                            ffi::sws_scale(
-                                sws.as_mut_ptr(),
-                                av.data.as_ptr() as *const *const u8,
-                                av.linesize.as_ptr(),
-                                0,
-                                height as c_int,
-                                dst_data.as_ptr(),
-                                dst_linesize.as_ptr(),
-                            ) > 0
-                        });
-                        if !ok {
-                            sws_shm = None;
+                    // Fast path: 1:1 NV12 -> RGBA32 parallel converter directly into SHM slot.
+                    if av.format == ffi::AVPixelFormat::AV_PIX_FMT_NV12 as c_int
+                        && shm_w == width
+                        && shm_h == height
+                        && height.is_multiple_of(2)
+                        && !av.data[0].is_null()
+                        && !av.data[1].is_null()
+                        && av.linesize[0] > 0
+                        && av.linesize[1] > 0
+                    {
+                        let y_stride = av.linesize[0] as usize;
+                        let uv_stride = av.linesize[1] as usize;
+                        if let (Some(y_len), Some(uv_len)) = (
+                            y_stride.checked_mul(height as usize),
+                            uv_stride.checked_mul((height as usize) / 2),
+                        ) {
+                            let ok = preview_shm::publish_rgba_in_place(shm_w, shm_h, |dst_ptr, dst_stride| {
+                                let Some(dst_len) = dst_stride.checked_mul(shm_h as usize) else {
+                                    return false;
+                                };
+                                unsafe {
+                                    let y_slice = std::slice::from_raw_parts(av.data[0], y_len);
+                                    let uv_slice = std::slice::from_raw_parts(av.data[1], uv_len);
+                                    let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, dst_len);
+                                    preview_shm::convert_nv12_to_rgba_parallel(
+                                        y_slice,
+                                        y_stride,
+                                        uv_slice,
+                                        uv_stride,
+                                        width as usize,
+                                        height as usize,
+                                        dst_slice,
+                                    )
+                                }
+                            });
+                            if ok {
+                                continue;
+                            }
                         }
                     }
-                    Err(err) => println!("sender: failed to build shm sws context: {err}"),
+
+                    // Fallback path: FFmpeg sws_scale directly into SHM slot (handles YUV420P, 4K scale, etc.).
+                    let pix_fmt = unsafe { std::mem::transmute::<c_int, ffi::AVPixelFormat>(av.format) };
+                    let ff_fmt = ff::format::Pixel::from(pix_fmt);
+                    match SwsSlot::ensure(
+                        &mut sws_shm,
+                        ff_fmt,
+                        width,
+                        height,
+                        ff::format::Pixel::RGBA,
+                        shm_w,
+                        shm_h,
+                    ) {
+                        Ok(sws) => {
+                            let ok = preview_shm::publish_rgba_in_place(shm_w, shm_h, |dst_ptr, dst_stride| {
+                                let Ok(dst_stride_i32) = c_int::try_from(dst_stride) else {
+                                    return false;
+                                };
+                                let Ok(height_i32) = c_int::try_from(height) else {
+                                    return false;
+                                };
+                                unsafe {
+                                    let dst_data: [*mut u8; 4] =
+                                        [dst_ptr, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()];
+                                    let dst_linesize: [c_int; 4] = [dst_stride_i32, 0, 0, 0];
+                                    ffi::sws_scale(
+                                        sws.as_mut_ptr(),
+                                        av.data.as_ptr() as *const *const u8,
+                                        av.linesize.as_ptr(),
+                                        0,
+                                        height_i32,
+                                        dst_data.as_ptr(),
+                                        dst_linesize.as_ptr(),
+                                    ) > 0
+                                }
+                            });
+                            if !ok {
+                                sws_shm = None;
+                            }
+                        }
+                        Err(err) => println!("sender: failed to build shm sws context: {err}"),
+                    }
                 }
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                eprintln!("sender: failed to spawn SHM preview worker: {err}");
+                return None;
             }
-        });
-        Self {
+        };
+        Some(Self {
             state,
             handle: Some(handle),
-        }
+        })
     }
 
     fn submit(&self, frame: &ff::util::frame::Video) {
         if let Some(cloned) = ClonedAvFrame::clone_from(frame) {
-            let mut guard = self.state.latest.lock().unwrap();
+            let mut guard = lock_unpoisoned(&self.state.latest);
             *guard = Some(cloned);
             self.state.cv.notify_one();
         }
@@ -1216,7 +1331,7 @@ pub fn redact_url_credentials(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
-    let (authority, tail) = match rest.find(|c| matches!(c, '/' | '?' | '#')) {
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
@@ -1357,7 +1472,7 @@ pub fn build_mjpeg_url(host: &str, port: u16) -> String {
 
 fn extract_url_host(url: &str) -> Option<String> {
     let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    let authority = after_scheme.split('/').next()?;
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
     let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
     if host_port.starts_with('[') {
         let end = host_port.find(']')?;
@@ -1368,19 +1483,24 @@ fn extract_url_host(url: &str) -> Option<String> {
     }
 }
 
+fn strip_rtsp_scheme(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    scheme.eq_ignore_ascii_case("rtsp").then_some(rest)
+}
+
 fn inject_rtsp_credentials(
     url: &str,
     username: Option<&str>,
     password: Option<&str>,
 ) -> String {
-    let Some(rest) = url.strip_prefix("rtsp://") else {
+    let Some(rest) = strip_rtsp_scheme(url) else {
         return url.to_string();
     };
     let user = username.map(str::trim).filter(|s| !s.is_empty());
     let Some(u) = user else {
         return url.to_string();
     };
-    let authority = rest.split('/').next().unwrap_or(rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
     if authority.contains('@') {
         return url.to_string();
     }
@@ -1400,8 +1520,8 @@ fn inject_rtsp_credentials(
 /// Derives the companion PCM RTSP URL (`rtspPort + 1`) from a primary RTSP URL,
 /// preserving credentials and host.
 pub fn derive_rtsp_companion_url(video_url: &str) -> Option<String> {
-    let rest = video_url.strip_prefix("rtsp://")?;
-    let (authority, _) = match rest.find('/') {
+    let rest = strip_rtsp_scheme(video_url)?;
+    let (authority, _) = match rest.find(['/', '?', '#']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
@@ -1415,13 +1535,18 @@ pub fn derive_rtsp_companion_url(video_url: &str) -> Option<String> {
         let p = host_port[end + 1..]
             .strip_prefix(':')
             .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&p| p > 0)
             .unwrap_or(8554);
         (h, p)
     } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
-        (h, p_str.parse::<u16>().unwrap_or(8554))
+        let p = p_str.parse::<u16>().ok().filter(|&p| p > 0).unwrap_or(8554);
+        (h, p)
     } else {
         (host_port, 8554)
     };
+    if host.is_empty() {
+        return None;
+    }
     let next_port = port.checked_add(1)?;
     Some(format!("rtsp://{auth_prefix}{host}:{next_port}/live"))
 }
@@ -1485,18 +1610,26 @@ pub fn resolve_stream_urls(
 }
 
 fn update_latest_video_pts(secs: f64) {
-    *LATEST_VIDEO_PTS.lock().unwrap() = Some((secs, Instant::now()));
+    if secs.is_finite() {
+        *lock_unpoisoned(&LATEST_VIDEO_PTS) = Some((secs, Instant::now()));
+    }
 }
 
 fn clear_latest_video_pts() {
-    *LATEST_VIDEO_PTS.lock().unwrap() = None;
+    *lock_unpoisoned(&LATEST_VIDEO_PTS) = None;
+}
+
+fn compute_av_delta_ms(audio_pts_sec: Option<f64>, video_sample: Option<(f64, Instant)>) -> Option<f32> {
+    let a_sec = audio_pts_sec.filter(|v| v.is_finite())?;
+    let (v_sec, v_at) = video_sample.filter(|(v, _)| v.is_finite())?;
+    let est_v = v_sec + v_at.elapsed().as_secs_f64();
+    let delta_ms = (a_sec - est_v) * 1000.0;
+    (delta_ms.is_finite() && delta_ms.abs() < 60_000.0).then_some(delta_ms as f32)
 }
 
 fn current_av_delta_ms(audio_pts_sec: Option<f64>) -> Option<f32> {
-    let a_sec = audio_pts_sec?;
-    let (v_sec, v_at) = (*LATEST_VIDEO_PTS.lock().unwrap())?;
-    let est_v = v_sec + v_at.elapsed().as_secs_f64();
-    Some(((a_sec - est_v) * 1000.0) as f32)
+    let sample = *lock_unpoisoned(&LATEST_VIDEO_PTS);
+    compute_av_delta_ms(audio_pts_sec, sample)
 }
 
 pub fn start_sender(source: StreamSource, url: String, on_frame: PreviewSink) -> bool {
@@ -1509,49 +1642,57 @@ fn spawn_control_latency_probe(
     control_port: u16,
     basic_auth: Option<(String, String)>,
 ) {
-    thread::spawn(move || {
-        let client = match reqwest::blocking::Client::builder()
-            .timeout(Duration::from_millis(600))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let ping_url = format!("http://{host}:{control_port}/ping");
-        let status_url = format!("http://{host}:{control_port}/status");
-        let mut rtt_window: Vec<f32> = Vec::with_capacity(5);
+    let _ = thread::Builder::new()
+        .name("sender-lat-probe".to_string())
+        .spawn(move || {
+            let client = match reqwest::blocking::Client::builder()
+                .timeout(Duration::from_millis(600))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+            {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let ping_url = format!("http://{host}:{control_port}/ping");
+            let status_url = format!("http://{host}:{control_port}/status");
+            let mut rtt_window: Vec<f32> = Vec::with_capacity(5);
 
-        while is_session_active(session_gen) {
-            let t0 = Instant::now();
-            if let Ok(resp) = client.get(&ping_url).send() {
-                if resp.status().is_success() {
+            while is_session_active(session_gen) {
+                let t0 = Instant::now();
+                if let Ok(resp) = client.get(&ping_url).send()
+                    && resp.status().is_success()
+                {
                     let rtt_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                    if rtt_window.len() >= 5 {
-                        rtt_window.remove(0);
-                    }
-                    rtt_window.push(rtt_ms);
-                    if let Some(&min_rtt) = rtt_window
-                        .iter()
-                        .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                    {
-                        LAT_RTT_MS_BITS.store(min_rtt.to_bits(), Ordering::Relaxed);
-                        LAT_TRANSPORT_MS_BITS.store((min_rtt * 0.5).to_bits(), Ordering::Relaxed);
-                        LAT_TRANSPORT_VALID.store(true, Ordering::Release);
+                    if rtt_ms.is_finite() {
+                        if rtt_window.len() >= 5 {
+                            rtt_window.remove(0);
+                        }
+                        rtt_window.push(rtt_ms);
+                        if let Some(&min_rtt) = rtt_window
+                            .iter()
+                            .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                        {
+                            LAT_RTT_MS_BITS.store(min_rtt.to_bits(), Ordering::Relaxed);
+                            LAT_TRANSPORT_MS_BITS
+                                .store((min_rtt * 0.5).to_bits(), Ordering::Relaxed);
+                            LAT_TRANSPORT_VALID.store(true, Ordering::Release);
+                        }
                     }
                 }
-            }
 
-            if !is_session_active(session_gen) {
-                break;
-            }
+                if !is_session_active(session_gen) {
+                    break;
+                }
 
-            let mut status_req = client.get(&status_url);
-            if let Some((ref u, ref p)) = basic_auth {
-                status_req = status_req.basic_auth(u, Some(p));
-            }
-            if let Ok(resp) = status_req.send() {
-                if let Ok(v) = resp.json::<serde_json::Value>() {
+                let mut status_req = client.get(&status_url);
+                if let Some((ref u, ref p)) = basic_auth {
+                    status_req = status_req.basic_auth(u, Some(p));
+                }
+                if let Ok(resp) = status_req.send()
+                    && resp.content_length().is_none_or(|len| len <= 64 * 1024)
+                    && let Ok(v) = resp.json::<serde_json::Value>()
+                {
                     let enc = v["encode_latency_ms"]
                         .as_f64()
                         .or_else(|| v["mobile_encode_ms"].as_f64())
@@ -1562,16 +1703,12 @@ fn spawn_control_latency_probe(
                         LAT_ENCODE_VALID.store(true, Ordering::Release);
                     }
                 }
-            }
 
-            for _ in 0..20 {
-                if !is_session_active(session_gen) {
+                if !sleep_interruptible(Duration::from_secs(2), || is_session_active(session_gen)) {
                     return;
                 }
-                thread::sleep(Duration::from_millis(100));
             }
-        }
-    });
+        });
 }
 
 pub fn start_sender_with_options(
@@ -1580,24 +1717,23 @@ pub fn start_sender_with_options(
     opts: StreamStartOptions,
     on_frame: PreviewSink,
 ) -> bool {
-    if let Some(ref host) = opts.host {
-        if !host.trim().is_empty() {
-            if let Err(err) = validate_stream_host(host) {
-                set_sender_error("INVALID_URL", err);
-                return false;
-            }
-        }
+    if let Some(ref host) = opts.host
+        && !host.trim().is_empty()
+        && let Err(err) = validate_stream_host(host)
+    {
+        set_sender_error("INVALID_URL", err);
+        return false;
     }
     let (video_url, companion_audio_url) = resolve_stream_urls(source, &url, &opts);
     if let Err(err) = validate_stream_url(source, &video_url) {
         set_sender_error("INVALID_URL", err);
         return false;
     }
-    if let Some(ref ca) = companion_audio_url {
-        if let Err(err) = validate_stream_url(StreamSource::Rtsp, ca) {
-            set_sender_error("INVALID_URL", format!("invalid companion audio URL: {err}"));
-            return false;
-        }
+    if let Some(ref ca) = companion_audio_url
+        && let Err(err) = validate_stream_url(StreamSource::Rtsp, ca)
+    {
+        set_sender_error("INVALID_URL", format!("invalid companion audio URL: {err}"));
+        return false;
     }
     let safe_video = redact_url_credentials(&video_url);
     let safe_audio = companion_audio_url.as_deref().map(redact_url_credentials);
@@ -1605,26 +1741,6 @@ pub fn start_sender_with_options(
         "sender: starting stream from {} at {} (companion_audio={:?}, push_receiver={})",
         source as u8, safe_video, safe_audio, opts.is_push_receiver
     );
-    if SENDER_RUNNING.load(Ordering::Relaxed) || SENDER_STOPPING.load(Ordering::Acquire) {
-        set_sender_error("ALREADY_RUNNING", "上一路视频流仍在退出，请稍候重试");
-        return false;
-    }
-    let session_gen = SENDER_SESSION_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    clear_sender_error();
-    clear_preview_and_metrics();
-    reset_latency_stats();
-    LAT_IS_PUSH_RECEIVER.store(opts.is_push_receiver, Ordering::Release);
-    DECODER_MODE.store(
-        if source == StreamSource::Rtsp { DECODER_STARTING } else { DECODER_NONE },
-        Ordering::Release,
-    );
-    SENDER_STATE.store(STATE_CONNECTING, Ordering::Release);
-    SENDER_RUNNING.store(true, Ordering::Release);
-    clear_latest_video_pts();
-    crate::audio::clear_stats();
-    set_sender_end_reason("connecting");
-    refresh_preview_channel();
-    HW_DECODE_FAILED_THIS_SESSION.store(false, Ordering::Relaxed);
 
     let basic_auth = opts
         .username
@@ -1633,60 +1749,160 @@ pub fn start_sender_with_options(
         .filter(|u| !u.is_empty())
         .map(|u| (u.to_string(), opts.password.clone().unwrap_or_default()));
 
-    if !opts.is_push_receiver {
-        if let Some(host) = opts
-            .host
+    let probe_target = if !opts.is_push_receiver {
+        opts.host
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| extract_url_host(&video_url))
-        {
-            let ctl_port = opts.control_port.filter(|&p| p > 0).unwrap_or(8080);
-            spawn_control_latency_probe(session_gen, host, ctl_port, basic_auth.clone());
-        }
-    }
+            .map(|host| (host, opts.control_port.filter(|&p| p > 0).unwrap_or(8080)))
+    } else {
+        None
+    };
 
-    let handle = thread::spawn(move || match source {
-        StreamSource::Mjpeg => run_mjpeg(session_gen, on_frame, video_url, companion_audio_url, basic_auth),
-        StreamSource::Rtsp => run_rtsp(session_gen, on_frame, video_url, companion_audio_url),
-    });
-    *SENDER_THREAD.lock().unwrap() = Some(handle);
+    let session_gen = {
+        let _lifecycle = lock_unpoisoned(&SENDER_LIFECYCLE_LOCK);
+        if SENDER_RUNNING.load(Ordering::Acquire) || SENDER_STOPPING.load(Ordering::Acquire) {
+            set_sender_error("ALREADY_RUNNING", "上一路视频流仍在退出，请稍候重试");
+            return false;
+        }
+        let session_gen = SENDER_SESSION_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        clear_sender_error();
+        clear_preview_and_metrics();
+        reset_latency_stats();
+        LAT_IS_PUSH_RECEIVER.store(opts.is_push_receiver, Ordering::Release);
+        DECODER_MODE.store(
+            if source == StreamSource::Rtsp { DECODER_STARTING } else { DECODER_NONE },
+            Ordering::Release,
+        );
+        SENDER_STATE.store(STATE_CONNECTING, Ordering::Release);
+        SENDER_RUNNING.store(true, Ordering::Release);
+        clear_latest_video_pts();
+        crate::audio::clear_stats();
+        set_sender_end_reason("connecting");
+        refresh_preview_channel();
+        HW_DECODE_FAILED_THIS_SESSION.store(false, Ordering::Relaxed);
+
+        let worker_basic_auth = basic_auth.clone();
+        let spawn_res = thread::Builder::new()
+            .name("sender-worker".to_string())
+            .spawn(move || match source {
+                StreamSource::Mjpeg => {
+                    run_mjpeg(session_gen, on_frame, video_url, companion_audio_url, worker_basic_auth)
+                }
+                StreamSource::Rtsp => {
+                    run_rtsp(session_gen, on_frame, video_url, companion_audio_url)
+                }
+            });
+        match spawn_res {
+            Ok(handle) => {
+                *lock_unpoisoned(&SENDER_THREAD) = Some(handle);
+                session_gen
+            }
+            Err(err) => {
+                SENDER_RUNNING.store(false, Ordering::Release);
+                SENDER_STATE.store(STATE_IDLE, Ordering::Release);
+                DECODER_MODE.store(DECODER_NONE, Ordering::Release);
+                set_sender_error("SPAWN_FAILED", format!("failed to spawn stream worker: {err}"));
+                return false;
+            }
+        }
+    };
+
+    if let Some((host, ctl_port)) = probe_target {
+        spawn_control_latency_probe(session_gen, host, ctl_port, basic_auth);
+    }
     true
 }
 
 pub fn stop_sender() {
-    let stop_gen = SENDER_SESSION_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    SENDER_STATE.store(STATE_STOPPING, Ordering::Release);
-    SENDER_RUNNING.store(false, Ordering::Release);
-    RTSP_IO_DEADLINE_MS.store(1, Ordering::Relaxed);
-    DECODER_MODE.store(DECODER_NONE, Ordering::Release);
-    clear_preview_and_metrics();
-    set_sender_end_reason("stop requested by client");
-    refresh_preview_channel();
-    if SENDER_STOPPING.swap(true, Ordering::AcqRel) {
-        return;
-    }
+    let (stop_gen, handle_to_join) = {
+        let _lifecycle = lock_unpoisoned(&SENDER_LIFECYCLE_LOCK);
+        let was_running = SENDER_RUNNING.load(Ordering::Acquire);
+        let was_stopping = SENDER_STOPPING.load(Ordering::Acquire);
+        let mut thread_guard = lock_unpoisoned(&SENDER_THREAD);
 
-    thread::spawn(move || {
-        if let Some(handle) = SENDER_THREAD.lock().unwrap().take() {
-            let _ = handle.join();
+        if was_stopping {
+            // Already stopping: re-assert abort flags without bumping SENDER_SESSION_GEN
+            // so the active joiner thread's generation check still clears SENDER_STOPPING.
+            SENDER_RUNNING.store(false, Ordering::Release);
+            RTSP_IO_DEADLINE_MS.store(1, Ordering::Relaxed);
+            return;
         }
+        if !was_running && thread_guard.is_none() {
+            SENDER_STATE.store(STATE_IDLE, Ordering::Release);
+            DECODER_MODE.store(DECODER_NONE, Ordering::Release);
+            SENDER_STOP_CV.notify_all();
+            return;
+        }
+
+        let stop_gen = SENDER_SESSION_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        SENDER_STATE.store(STATE_STOPPING, Ordering::Release);
+        SENDER_RUNNING.store(false, Ordering::Release);
+        RTSP_IO_DEADLINE_MS.store(1, Ordering::Relaxed);
+        DECODER_MODE.store(DECODER_NONE, Ordering::Release);
+        clear_preview_and_metrics();
+        set_sender_end_reason("stop requested by client");
+        refresh_preview_channel();
+
+        let handle = thread_guard.take();
+        if handle.is_none() {
+            SENDER_STOPPING.store(false, Ordering::Release);
+            SENDER_STATE.store(STATE_IDLE, Ordering::Release);
+            SENDER_STOP_CV.notify_all();
+            return;
+        }
+        SENDER_STOPPING.store(true, Ordering::Release);
+        (stop_gen, handle)
+    };
+
+    let finish_stop = move |handle: Option<JoinHandle<()>>| {
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+        let _lifecycle = lock_unpoisoned(&SENDER_LIFECYCLE_LOCK);
         if SENDER_SESSION_GEN.load(Ordering::Acquire) == stop_gen {
             clear_preview_and_metrics();
             SENDER_STOPPING.store(false, Ordering::Release);
             SENDER_STATE.store(STATE_IDLE, Ordering::Release);
+            SENDER_STOP_CV.notify_all();
         }
-    });
+    };
+
+    let spawn_res = thread::Builder::new()
+        .name("sender-stop".to_string())
+        .spawn(move || finish_stop(handle_to_join));
+    if spawn_res.is_err() {
+        // Fallback when OS refuses a helper thread: clear stopping state so we never wedge.
+        let _lifecycle = lock_unpoisoned(&SENDER_LIFECYCLE_LOCK);
+        if SENDER_SESSION_GEN.load(Ordering::Acquire) == stop_gen {
+            clear_preview_and_metrics();
+            SENDER_STOPPING.store(false, Ordering::Release);
+            SENDER_STATE.store(STATE_IDLE, Ordering::Release);
+            SENDER_STOP_CV.notify_all();
+        }
+    }
 }
 
 pub fn stop_sender_and_wait(timeout: Duration) {
-    if sender_is_running() || sender_is_stopping() || SENDER_THREAD.lock().unwrap().is_some() {
+    if sender_is_running() || sender_is_stopping() || lock_unpoisoned(&SENDER_THREAD).is_some() {
         stop_sender();
     }
     let deadline = Instant::now() + timeout;
-    while (sender_is_running() || sender_is_stopping()) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
+    let mut guard = lock_unpoisoned(&SENDER_LIFECYCLE_LOCK);
+    while sender_is_running() || sender_is_stopping() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let (next_guard, wait_res) = SENDER_STOP_CV
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next_guard;
+        if wait_res.timed_out() {
+            break;
+        }
     }
     if sender_is_stopping() {
         SENDER_STOPPING.store(false, Ordering::Release);
@@ -1694,11 +1910,13 @@ pub fn stop_sender_and_wait(timeout: Duration) {
     } else if !sender_is_running() {
         SENDER_STATE.store(STATE_IDLE, Ordering::Release);
     }
+    drop(guard);
 }
 
 // --- Companion RTSP Audio worker (HTTP-MJPEG standalone audio & RTSP PCM port+1) ---
 
 struct CompanionInterrupt {
+    session_gen: u64,
     stop: Arc<AtomicBool>,
     deadline_ms: AtomicU64,
 }
@@ -1711,6 +1929,9 @@ unsafe extern "C" fn companion_interrupt_cb(opaque: *mut c_void) -> c_int {
         return 0;
     }
     let state = unsafe { &*(opaque as *const CompanionInterrupt) };
+    if SENDER_SESSION_GEN.load(Ordering::Relaxed) != state.session_gen {
+        return 1;
+    }
     if state.stop.load(Ordering::Relaxed) {
         return 1;
     }
@@ -1785,16 +2006,24 @@ struct CompanionAudioHandle {
 }
 
 impl CompanionAudioHandle {
-    fn spawn(url: String) -> Self {
+    fn spawn(session_gen: u64, url: String) -> Option<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
-            run_companion_rtsp_audio(url, stop_clone);
-        });
-        Self {
+        let handle = match thread::Builder::new()
+            .name("sender-companion-audio".to_string())
+            .spawn(move || {
+                run_companion_rtsp_audio(session_gen, url, stop_clone);
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                eprintln!("sender: failed to spawn companion RTSP audio worker: {err}");
+                return None;
+            }
+        };
+        Some(Self {
             stop,
             handle: Some(handle),
-        }
+        })
     }
 }
 
@@ -1807,22 +2036,27 @@ impl Drop for CompanionAudioHandle {
     }
 }
 
-fn run_companion_rtsp_audio(url: String, stop: Arc<AtomicBool>) {
+fn run_companion_rtsp_audio(session_gen: u64, url: String, stop: Arc<AtomicBool>) {
     if ff::init().is_err() {
         return;
     }
     let interrupt = CompanionInterrupt {
+        session_gen,
         stop: Arc::clone(&stop),
         deadline_ms: AtomicU64::new(0),
     };
-    let should_continue = || SENDER_RUNNING.load(Ordering::Acquire) && !stop.load(Ordering::Acquire);
+    let should_continue = || is_session_active(session_gen) && !stop.load(Ordering::Acquire);
+    let mut backoff = ExponentialBackoff::new(Duration::from_millis(150), Duration::from_millis(5000));
 
     let safe_url = redact_url_credentials(&url);
     println!("sender: companion RTSP audio worker armed for {safe_url}");
 
     'outer: while should_continue() {
         if !crate::audio::is_audio_enabled() {
-            thread::sleep(Duration::from_millis(80));
+            backoff.reset();
+            if !sleep_interruptible(Duration::from_millis(80), should_continue) {
+                break 'outer;
+            }
             continue;
         }
 
@@ -1842,29 +2076,25 @@ fn run_companion_rtsp_audio(url: String, stop: Arc<AtomicBool>) {
         opts.set("reorder_queue_size", "0");
         opts.set("tcp_nodelay", "1");
 
-        interrupt.deadline_ms.store(now_ms() + 5000, Ordering::Relaxed);
+        interrupt
+            .deadline_ms
+            .store(now_ms().saturating_add(5000), Ordering::Relaxed);
         let open_res = open_companion_rtsp_input(&url, opts, &interrupt);
         interrupt.deadline_ms.store(0, Ordering::Relaxed);
 
         let mut ictx = match open_res {
             Ok(ctx) => ctx,
             Err(_) => {
-                for _ in 0..8 {
-                    if !should_continue() {
-                        break 'outer;
-                    }
-                    thread::sleep(Duration::from_millis(80));
+                if !sleep_interruptible(backoff.next_delay(), should_continue) {
+                    break 'outer;
                 }
                 continue;
             }
         };
 
         let Some(stream) = ictx.streams().best(ff::media::Type::Audio) else {
-            for _ in 0..8 {
-                if !should_continue() {
-                    break 'outer;
-                }
-                thread::sleep(Duration::from_millis(80));
+            if !sleep_interruptible(backoff.next_delay(), should_continue) {
+                break 'outer;
             }
             continue;
         };
@@ -1874,11 +2104,8 @@ fn run_companion_rtsp_audio(url: String, stop: Arc<AtomicBool>) {
         let Ok(mut adec) = ff::codec::context::Context::from_parameters(stream.parameters())
             .and_then(|ctx| ctx.decoder().audio())
         else {
-            for _ in 0..8 {
-                if !should_continue() {
-                    break 'outer;
-                }
-                thread::sleep(Duration::from_millis(80));
+            if !sleep_interruptible(backoff.next_delay(), should_continue) {
+                break 'outer;
             }
             continue;
         };
@@ -1891,12 +2118,15 @@ fn run_companion_rtsp_audio(url: String, stop: Arc<AtomicBool>) {
         let mut swr_in_spec: Option<(ff::format::Sample, ff::ChannelLayout, u32)> = None;
         let mut last_audio_open_fail: Option<Instant> = None;
         let mut pcm_scratch: Vec<f32> = Vec::new();
+        let mut audio_pts_tracker = PtsTracker::new(a_tb.numerator(), a_tb.denominator());
 
         while should_continue() {
             if !crate::audio::is_audio_enabled() {
                 break;
             }
-            interrupt.deadline_ms.store(now_ms() + 3000, Ordering::Relaxed);
+            interrupt
+                .deadline_ms
+                .store(now_ms().saturating_add(3000), Ordering::Relaxed);
             let read_res = packet.read(&mut ictx);
             interrupt.deadline_ms.store(0, Ordering::Relaxed);
             if read_res.is_err() {
@@ -1922,7 +2152,7 @@ fn run_companion_rtsp_audio(url: String, stop: Arc<AtomicBool>) {
             }
             if audio_player.is_none() {
                 let retry_ok = last_audio_open_fail
-                    .map_or(true, |at| at.elapsed() >= Duration::from_secs(2));
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(2));
                 if retry_ok {
                     match crate::audio::AudioPlayer::open() {
                         Ok(player) => {
@@ -1937,65 +2167,72 @@ fn run_companion_rtsp_audio(url: String, stop: Arc<AtomicBool>) {
                 }
             }
 
-            if let Some(player) = audio_player.as_mut() {
-                if adec.send_packet(&packet).is_ok() {
-                    let mut decoded_audio = ff::util::frame::Audio::empty();
-                    while adec.receive_frame(&mut decoded_audio).is_ok() {
-                        let in_fmt = decoded_audio.format();
-                        let in_rate = decoded_audio.rate();
-                        let in_layout = if decoded_audio.channel_layout().is_empty() {
-                            ff::ChannelLayout::default(decoded_audio.channels() as i32)
-                        } else {
-                            decoded_audio.channel_layout()
-                        };
-                        let spec = (in_fmt, in_layout, in_rate);
+            if let Some(player) = audio_player.as_mut()
+                && adec.send_packet(&packet).is_ok()
+            {
+                let mut decoded_audio = ff::util::frame::Audio::empty();
+                while adec.receive_frame(&mut decoded_audio).is_ok() {
+                    backoff.reset();
+                    let in_fmt = decoded_audio.format();
+                    let in_rate = decoded_audio.rate();
+                    if in_rate == 0 || decoded_audio.channels() == 0 {
+                        continue;
+                    }
+                    let in_layout = if decoded_audio.channel_layout().is_empty() {
+                        ff::ChannelLayout::default(decoded_audio.channels() as i32)
+                    } else {
+                        decoded_audio.channel_layout()
+                    };
+                    let spec = (in_fmt, in_layout, in_rate);
 
-                        if swr_ctx.is_none() || swr_in_spec != Some(spec) {
-                            let out_layout =
-                                ff::ChannelLayout::default(player.channels() as i32);
-                            match ff::software::resampling::Context::get(
-                                in_fmt,
-                                in_layout,
-                                in_rate,
-                                ff::format::Sample::F32(ff::format::sample::Type::Packed),
-                                out_layout,
-                                player.sample_rate(),
-                            ) {
-                                Ok(ctx) => {
-                                    swr_ctx = Some(ctx);
-                                    swr_in_spec = Some(spec);
-                                }
-                                Err(err) => {
-                                    eprintln!("sender: companion resampler error: {err}");
-                                    continue;
-                                }
+                    if swr_ctx.is_none() || swr_in_spec != Some(spec) {
+                        let out_layout =
+                            ff::ChannelLayout::default(player.channels() as i32);
+                        match ff::software::resampling::Context::get(
+                            in_fmt,
+                            in_layout,
+                            in_rate,
+                            ff::format::Sample::F32(ff::format::sample::Type::Packed),
+                            out_layout,
+                            player.sample_rate(),
+                        ) {
+                            Ok(ctx) => {
+                                swr_ctx = Some(ctx);
+                                swr_in_spec = Some(spec);
+                            }
+                            Err(err) => {
+                                eprintln!("sender: companion resampler error: {err}");
+                                continue;
                             }
                         }
+                    }
 
-                        let mut resampled = ff::util::frame::Audio::empty();
-                        if swr_ctx
-                            .as_mut()
-                            .unwrap()
-                            .run(&decoded_audio, &mut resampled)
-                            .is_ok()
-                        {
-                            let sample_count = resampled.samples() * player.channels();
-                            let byte_len = sample_count * std::mem::size_of::<f32>();
-                            let raw = resampled.data(0);
-                            if raw.len() >= byte_len {
-                                pcm_scratch.clear();
-                                pcm_scratch.reserve(sample_count);
-                                for chunk in raw[..byte_len].chunks_exact(4) {
-                                    pcm_scratch.push(f32::from_ne_bytes([
-                                        chunk[0], chunk[1], chunk[2], chunk[3],
-                                    ]));
-                                }
-                                let av_delta_ms = current_av_delta_ms(pts_to_seconds(
-                                    decoded_audio.pts().or_else(|| packet.pts()),
-                                    a_tb,
-                                ));
-                                player.push_samples(&pcm_scratch, av_delta_ms);
+                    let mut resampled = ff::util::frame::Audio::empty();
+                    let Some(swr) = swr_ctx.as_mut() else {
+                        continue;
+                    };
+                    if swr.run(&decoded_audio, &mut resampled).is_ok() {
+                        let Some(sample_count) = resampled.samples().checked_mul(player.channels()) else {
+                            continue;
+                        };
+                        let Some(byte_len) = sample_count.checked_mul(std::mem::size_of::<f32>()) else {
+                            continue;
+                        };
+                        let raw = resampled.data(0);
+                        if raw.len() >= byte_len {
+                            pcm_scratch.clear();
+                            pcm_scratch.reserve(sample_count);
+                            for chunk in raw[..byte_len].as_chunks::<4>().0 {
+                                pcm_scratch.push(f32::from_ne_bytes(*chunk));
                             }
+                            let a_secs = audio_pts_tracker
+                                .observe_packet(
+                                    decoded_audio.pts().or_else(|| packet.pts()),
+                                    packet.dts(),
+                                )
+                                .and_then(|u| audio_pts_tracker.unwrapped_to_seconds(u));
+                            let av_delta_ms = current_av_delta_ms(a_secs);
+                            player.push_samples(&pcm_scratch, av_delta_ms);
                         }
                     }
                 }
@@ -2005,11 +2242,8 @@ fn run_companion_rtsp_audio(url: String, stop: Arc<AtomicBool>) {
         }
 
         drop(audio_player);
-        for _ in 0..6 {
-            if !should_continue() {
-                break 'outer;
-            }
-            thread::sleep(Duration::from_millis(80));
+        if !sleep_interruptible(backoff.next_delay(), should_continue) {
+            break 'outer;
         }
     }
 
@@ -2017,6 +2251,14 @@ fn run_companion_rtsp_audio(url: String, stop: Arc<AtomicBool>) {
 }
 
 // --- MJPEG path ---
+
+fn mjpeg_failure_is_non_retryable(reason: &str) -> bool {
+    reason.contains("unexpected MJPEG Content-Type")
+        || reason.contains("401 ")
+        || reason.contains("403 ")
+        || reason.contains("404 ")
+        || reason.contains("could not create MJPEG client")
+}
 
 fn run_mjpeg(
     session_gen: u64,
@@ -2030,7 +2272,8 @@ fn run_mjpeg(
     println!("sender: connecting to MJPEG at {}", redact_url_credentials(&url));
 
     // Spawn standalone RTSP audio receiver alongside MJPEG when configured.
-    let _companion_audio = companion_audio_url.map(CompanionAudioHandle::spawn);
+    let _companion_audio = companion_audio_url
+        .and_then(|audio_url| CompanionAudioHandle::spawn(session_gen, audio_url));
 
     // The MJPEG response is a long-lived stream, so there is deliberately no
     // overall request timeout (it would cut the feed periodically). mjpeg.rs
@@ -2040,68 +2283,117 @@ fn run_mjpeg(
     let mut gate = FpsGate::new(0);
     let mut frame_index: u64 = 0;
 
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("tokio runtime for mjpeg");
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            set_sender_error("MJPEG_FAILED", format!("failed to create MJPEG runtime: {err}"));
+            return;
+        }
+    };
     let auth_ref = basic_auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
-    let end = rt.block_on(mjpeg::run_session(
-        &url,
-        auth_ref,
-        || SENDER_RUNNING.load(Ordering::Relaxed),
-        |jpeg| {
-            // The phone keeps sending every frame it produces, so the byte
-            // counter stays on real traffic while the frame counter reports
-            // what was actually forwarded.
-            CLIENT_BYTES_RECEIVED.fetch_add(jpeg.len() as u64, Ordering::Relaxed);
-            if !gate.allow() {
+    let session_started = Instant::now();
+    let mut ever_received_frame = false;
+    let mut backoff = ExponentialBackoff::new(Duration::from_millis(200), Duration::from_millis(3000));
+
+    while is_session_active(session_gen) {
+        let mut received_this_attempt = false;
+        let end = rt.block_on(mjpeg::run_session(
+            &url,
+            auth_ref,
+            || is_session_active(session_gen),
+            |jpeg| {
+                // The phone keeps sending every frame it produces, so the byte
+                // counter stays on real traffic while the frame counter reports
+                // what was actually forwarded.
+                CLIENT_BYTES_RECEIVED.fetch_add(jpeg.len() as u64, Ordering::Relaxed);
+                received_this_attempt = true;
+                ever_received_frame = true;
+                if !gate.allow() {
+                    return;
+                }
+                CLIENT_FRAMES.fetch_add(1, Ordering::Relaxed);
+                if frame_index == 0 && is_session_active(session_gen) {
+                    SENDER_STATE.store(STATE_STREAMING, Ordering::Release);
+                    set_sender_end_reason("streaming");
+                }
+                if frame_index.is_multiple_of(30) || STREAM_WIDTH.load(Ordering::Relaxed) == 0 {
+                    let mut dec = JpegDecoder::new(&jpeg);
+                    if dec.decode_headers().is_ok()
+                        && let Some((w, h)) = dec.dimensions()
+                        && let (Ok(w32), Ok(h32)) = (u32::try_from(w), u32::try_from(h))
+                    {
+                        STREAM_WIDTH.store(w32, Ordering::Relaxed);
+                        STREAM_HEIGHT.store(h32, Ordering::Relaxed);
+                    }
+                }
+                frame_index = frame_index.wrapping_add(1);
+
+                if PREVIEW_ENABLED.load(Ordering::Relaxed) {
+                    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+                    let mut dec = JpegDecoder::new_with_options(&jpeg, opts);
+                    if let Ok(rgba) = dec.decode()
+                        && let Some((w, h)) = dec.dimensions()
+                        && let (Ok(w32), Ok(h32), Some(stride_bytes)) = (
+                            u32::try_from(w),
+                            u32::try_from(h),
+                            w.checked_mul(4).and_then(|s| u32::try_from(s).ok()),
+                        )
+                    {
+                        let expected_len = (stride_bytes as usize).checked_mul(h);
+                        if expected_len.is_some_and(|need| rgba.len() >= need) {
+                            STREAM_WIDTH.store(w32, Ordering::Relaxed);
+                            STREAM_HEIGHT.store(h32, Ordering::Relaxed);
+                            preview_shm::publish_rgba(w32, h32, &rgba, stride_bytes);
+                        }
+                    }
+                    if preview_shm::has_mjpeg_subscribers() {
+                        send_preview_frame(&on_frame, &jpeg);
+                    }
+                }
+                if is_cam_running() && is_cam_active() && cam_client_connected() {
+                    push_frame(IncomingFrame::Jpeg(jpeg));
+                }
+            },
+        ));
+
+        if received_this_attempt {
+            backoff.reset();
+        }
+
+        match end {
+            MjpegEnd::Stopped => {
+                set_sender_end_reason("stop requested by client");
                 return;
             }
-            CLIENT_FRAMES.fetch_add(1, Ordering::Relaxed);
-            if frame_index == 0 && is_session_active(session_gen) {
-                SENDER_STATE.store(STATE_STREAMING, Ordering::Release);
-                set_sender_end_reason("streaming");
-            }
-            if frame_index % 30 == 0 || STREAM_WIDTH.load(Ordering::Relaxed) == 0 {
-                let mut dec = JpegDecoder::new(&jpeg);
-                if dec.decode_headers().is_ok() {
-                    if let Some((w, h)) = dec.dimensions() {
-                        STREAM_WIDTH.store(w as u32, Ordering::Relaxed);
-                        STREAM_HEIGHT.store(h as u32, Ordering::Relaxed);
-                    }
+            MjpegEnd::Ended => {
+                if !ever_received_frame {
+                    println!("sender: MJPEG stream ended before first frame");
+                    set_sender_end_reason("MJPEG response ended");
+                    return;
                 }
+                println!("sender: MJPEG stream ended; reconnecting with backoff");
+                set_sender_end_reason("MJPEG stream ended; reconnecting");
             }
-            frame_index = frame_index.wrapping_add(1);
-
-            if PREVIEW_ENABLED.load(Ordering::Relaxed) {
-                let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
-                let mut dec = JpegDecoder::new_with_options(&jpeg, opts);
-                if let Ok(rgba) = dec.decode() {
-                    if let Some((w, h)) = dec.dimensions() {
-                        STREAM_WIDTH.store(w as u32, Ordering::Relaxed);
-                        STREAM_HEIGHT.store(h as u32, Ordering::Relaxed);
-                        preview_shm::publish_rgba(w as u32, h as u32, &rgba, (w * 4) as u32);
-                    }
+            MjpegEnd::Failed(reason) => {
+                if mjpeg_failure_is_non_retryable(&reason)
+                    || (!ever_received_frame && session_started.elapsed() >= Duration::from_secs(5))
+                {
+                    println!("sender: MJPEG stream failed: {reason}");
+                    set_sender_error("MJPEG_FAILED", reason);
+                    return;
                 }
-                if preview_shm::has_mjpeg_subscribers() {
-                    send_preview_frame(&on_frame, &jpeg);
-                }
+                println!("sender: MJPEG transient failure ({reason}); retrying");
+                set_sender_end_reason(format!("MJPEG reconnecting: {reason}"));
             }
-            if is_cam_running() && is_cam_active() && cam_client_connected() {
-                push_frame(IncomingFrame::Jpeg(jpeg));
-            }
-        },
-    ));
-
-    match end {
-        MjpegEnd::Stopped => set_sender_end_reason("stop requested by client"),
-        MjpegEnd::Ended => {
-            println!("sender: MJPEG stream ended");
-            set_sender_end_reason("MJPEG response ended");
         }
-        MjpegEnd::Failed(reason) => {
-            println!("sender: MJPEG stream failed: {reason}");
-            set_sender_error("MJPEG_FAILED", reason);
+
+        let delay = backoff.next_delay();
+        if !sleep_interruptible(delay, || is_session_active(session_gen)) {
+            set_sender_end_reason("stop requested by client");
+            return;
         }
     }
 }
@@ -2112,10 +2404,14 @@ unsafe extern "C" fn get_hw_format(
     _ctx: *mut ffi::AVCodecContext,
     pix_fmts: *const ffi::AVPixelFormat,
 ) -> ffi::AVPixelFormat {
+    if pix_fmts.is_null() {
+        return ffi::AVPixelFormat::AV_PIX_FMT_NONE;
+    }
+    let desired = HW_PIX_FMT.load(Ordering::Acquire);
     let mut p = pix_fmts;
     unsafe {
         while *p != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
-            if *p == HW_PIX_FMT {
+            if *p as i32 == desired {
                 return *p;
             }
             p = p.add(1);
@@ -2140,11 +2436,11 @@ unsafe fn try_attach_hw(
     let mut i = 0;
     let mut matched_fmt: Option<ffi::AVPixelFormat> = None;
     loop {
-        let config = ffi::avcodec_get_hw_config(decoder_codec.as_ptr(), i);
+        let config = unsafe { ffi::avcodec_get_hw_config(decoder_codec.as_ptr(), i) };
         if config.is_null() {
             break;
         }
-        let cfg = *config;
+        let cfg = unsafe { *config };
         if (cfg.methods & ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32) != 0
             && cfg.device_type == hwaccel_type
         {
@@ -2162,13 +2458,15 @@ unsafe fn try_attach_hw(
     };
 
     let mut hw_device_ctx: *mut ffi::AVBufferRef = ptr::null_mut();
-    let ret = ffi::av_hwdevice_ctx_create(
-        &mut hw_device_ctx,
-        hwaccel_type,
-        ptr::null(),
-        ptr::null_mut(),
-        0,
-    );
+    let ret = unsafe {
+        ffi::av_hwdevice_ctx_create(
+            &mut hw_device_ctx,
+            hwaccel_type,
+            ptr::null(),
+            ptr::null_mut(),
+            0,
+        )
+    };
     if ret < 0 {
         return Err(format!(
             "{} device initialization failed (FFmpeg error {ret})",
@@ -2176,8 +2474,8 @@ unsafe fn try_attach_hw(
         ));
     }
 
-    let hw_device_ref = ffi::av_buffer_ref(hw_device_ctx);
-    ffi::av_buffer_unref(&mut hw_device_ctx);
+    let hw_device_ref = unsafe { ffi::av_buffer_ref(hw_device_ctx) };
+    unsafe { ffi::av_buffer_unref(&mut hw_device_ctx) };
     if hw_device_ref.is_null() {
         return Err(format!(
             "{} device reference creation failed",
@@ -2185,16 +2483,34 @@ unsafe fn try_attach_hw(
         ));
     }
 
-    HW_PIX_FMT = fmt;
-    let ctx_ptr = decoder.as_mut_ptr();
-    (*ctx_ptr).hw_device_ctx = hw_device_ref;
-    (*ctx_ptr).get_format = Some(get_hw_format);
+    HW_PIX_FMT.store(fmt as i32, Ordering::Release);
+    unsafe {
+        let ctx_ptr = decoder.as_mut_ptr();
+        (*ctx_ptr).hw_device_ctx = hw_device_ref;
+        (*ctx_ptr).get_format = Some(get_hw_format);
+    }
     Ok(())
 }
 
-unsafe extern "C" fn rtsp_interrupt_cb(_opaque: *mut c_void) -> c_int {
+struct RtspInterrupt {
+    session_gen: u64,
+    deadline_ms: AtomicU64,
+}
+
+unsafe extern "C" fn rtsp_interrupt_cb(opaque: *mut c_void) -> c_int {
     if !SENDER_RUNNING.load(Ordering::Relaxed) {
         return 1;
+    }
+    if !opaque.is_null() {
+        let state = unsafe { &*(opaque as *const RtspInterrupt) };
+        if SENDER_SESSION_GEN.load(Ordering::Relaxed) != state.session_gen {
+            return 1;
+        }
+        let deadline = state.deadline_ms.load(Ordering::Relaxed);
+        if deadline != 0 && now_ms() >= deadline {
+            return 1;
+        }
+        return 0;
     }
     let deadline = RTSP_IO_DEADLINE_MS.load(Ordering::Relaxed);
     if deadline != 0 && now_ms() >= deadline {
@@ -2206,6 +2522,7 @@ unsafe extern "C" fn rtsp_interrupt_cb(_opaque: *mut c_void) -> c_int {
 fn open_rtsp_input_interruptible(
     url: &str,
     mut opts: ff::Dictionary,
+    interrupt: &RtspInterrupt,
 ) -> Result<ff::format::context::Input, ff::Error> {
     let c_url = CString::new(url).map_err(|_| ff::Error::InvalidData)?;
     let rtsp_fmt = find_rtsp_input_format()?;
@@ -2217,7 +2534,7 @@ fn open_rtsp_input_interruptible(
         }
         (*ps).interrupt_callback = ffi::AVIOInterruptCB {
             callback: Some(rtsp_interrupt_cb),
-            opaque: ptr::null_mut(),
+            opaque: (interrupt as *const RtspInterrupt) as *mut c_void,
         };
 
         let mut opts_ptr = opts.disown();
@@ -2286,34 +2603,32 @@ fn open_video_decoder(
         unsafe {
             let ctx = context.as_mut_ptr();
             (*ctx).flags |= ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
-            (*ctx).flags2 |= ffi::AV_CODEC_FLAG2_FAST as i32;
+            (*ctx).flags2 |= ffi::AV_CODEC_FLAG2_FAST;
         }
     }
     context.decoder().video()
 }
 
+type OpenedAudioTrack = (usize, ff::decoder::Audio, ff::Rational);
+type OpenedRtspStream = (
+    ff::format::context::Input,
+    usize,
+    ff::decoder::Video,
+    Option<ffi::AVHWDeviceType>,
+    ff::Rational,
+    Option<OpenedAudioTrack>,
+);
+
 fn open_rtsp_stream(
     url: &str,
     use_hw: &mut bool,
     lat: RtspLatencyOptions,
-) -> Result<
-    (
-        ff::format::context::Input,
-        usize,
-        ff::decoder::Video,
-        Option<ffi::AVHWDeviceType>,
-        // The stream's own time base, needed to turn packet timestamps into
-        // milliseconds for the latency readout.
-        ff::Rational,
-        // Audio track, when the phone is sending one: index, decoder, time base.
-        Option<(usize, ff::decoder::Audio, ff::Rational)>,
-    ),
-    ff::Error,
-> {
+    interrupt: &RtspInterrupt,
+) -> Result<OpenedRtspStream, ff::Error> {
     let mut opts = ff::Dictionary::new();
 
     opts.set("rtsp_transport", lat.transport);
-    *LAT_ACTIVE_TRANSPORT.lock().unwrap() = lat.transport.to_string();
+    *lock_unpoisoned(&LAT_ACTIVE_TRANSPORT) = lat.transport.to_string();
 
     // Bound the handshake and every later read, in microseconds, and back it
     // with AVIOInterruptCB so stop_sender() or a half-open WiFi restart never
@@ -2335,8 +2650,11 @@ fn open_rtsp_stream(
     }
 
     let open_started = Instant::now();
-    RTSP_IO_DEADLINE_MS.store(now_ms() + 5000, Ordering::Relaxed);
-    let ictx = open_rtsp_input_interruptible(url, opts);
+    let deadline = now_ms().saturating_add(5000);
+    interrupt.deadline_ms.store(deadline, Ordering::Relaxed);
+    RTSP_IO_DEADLINE_MS.store(deadline, Ordering::Relaxed);
+    let ictx = open_rtsp_input_interruptible(url, opts, interrupt);
+    interrupt.deadline_ms.store(0, Ordering::Relaxed);
     RTSP_IO_DEADLINE_MS.store(0, Ordering::Relaxed);
     let ictx = ictx?;
     LAT_RTSP_OPEN_MS_BITS.store(
@@ -2403,7 +2721,7 @@ fn open_rtsp_stream(
         unsafe {
             let ctx = decoder.as_mut_ptr();
             (*ctx).flags |= ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
-            (*ctx).flags2 |= ffi::AV_CODEC_FLAG2_FAST as i32;
+            (*ctx).flags2 |= ffi::AV_CODEC_FLAG2_FAST;
         }
     }
 
@@ -2428,15 +2746,15 @@ struct SwsSlot {
 }
 
 impl SwsSlot {
-    fn ensure<'a>(
-        slot: &'a mut Option<SwsSlot>,
+    fn ensure(
+        slot: &mut Option<SwsSlot>,
         src_fmt: ff::format::Pixel,
         src_w: u32,
         src_h: u32,
         dst_fmt: ff::format::Pixel,
         dst_w: u32,
         dst_h: u32,
-    ) -> Result<&'a mut ff::software::scaling::Context, ff::Error> {
+    ) -> Result<&mut ff::software::scaling::Context, ff::Error> {
         let needs_rebuild = match slot {
             Some(s) => {
                 s.src_fmt != src_fmt
@@ -2468,7 +2786,7 @@ impl SwsSlot {
                 dst_h,
             });
         }
-        Ok(&mut slot.as_mut().unwrap().ctx)
+        slot.as_mut().map(|s| &mut s.ctx).ok_or(ff::Error::Bug)
     }
 }
 
@@ -2481,6 +2799,9 @@ impl SwsSlot {
 fn preview_dimensions(width: u32, height: u32) -> (u32, u32) {
     const MAX_W: u32 = 1280;
     const MAX_H: u32 = 720;
+    if width == 0 || height == 0 {
+        return (0, 0);
+    }
     if width <= MAX_W && height <= MAX_H {
         return (width, height);
     }
@@ -2503,12 +2824,211 @@ fn unref_packet(packet: &mut ff::Packet) {
     unsafe { ffi::av_packet_unref(packet.as_mut_ptr()) };
 }
 
+fn sanitize_pts(pts: Option<i64>) -> Option<i64> {
+    pts.filter(|&p| p != ffi::AV_NOPTS_VALUE)
+}
+
 fn pts_to_seconds(pts: Option<i64>, tb: ff::Rational) -> Option<f64> {
-    let p = pts?;
-    if p == ffi::AV_NOPTS_VALUE || tb.denominator() == 0 {
+    let p = sanitize_pts(pts)?;
+    if tb.numerator() <= 0 || tb.denominator() <= 0 {
         return None;
     }
-    Some(p as f64 * tb.numerator() as f64 / tb.denominator() as f64)
+    let secs = (p as f64) * (tb.numerator() as f64) / (tb.denominator() as f64);
+    secs.is_finite().then_some(secs)
+}
+
+const WRAP_32: i128 = 1_i128 << 32;
+const WRAP_33: i128 = 1_i128 << 33;
+const MAX_BACKLOG_SECS: f64 = 5.0;
+const DISCONTINUITY_WINDOW_SECS: f64 = 10.0;
+const REBASE_COHERENT_PACKETS: u32 = 3;
+
+/// Overflow-free PTS/DTS unwrapper and backlog calculator handling:
+/// - `AV_NOPTS_VALUE` (`i64::MIN`) and negative PTS/DTS deltas
+/// - 32-bit RTP (RFC 3550) and 33-bit MPEG-TS/SRT/RTMP wraparound
+/// - Out-of-order packets straddling wraparound boundaries
+/// - Single corrupt timestamp spikes (rejected without poisoning)
+/// - Genuine mid-stream clock resets (rebased after 3 coherent packets)
+#[derive(Clone, Debug)]
+pub(crate) struct PtsTracker {
+    tb_num: i32,
+    tb_den: i32,
+    max_jump_ticks: i128,
+    wrap_offset: i128,
+    active_modulus: Option<i128>,
+    last_raw: Option<i64>,
+    highest_unwrapped: Option<i128>,
+    pending_rebase_last: Option<i64>,
+    pending_rebase_count: u32,
+}
+
+impl PtsTracker {
+    pub(crate) fn new(tb_num: i32, tb_den: i32) -> Self {
+        let max_jump_ticks = if tb_num > 0 && tb_den > 0 {
+            let ticks = (DISCONTINUITY_WINDOW_SECS * f64::from(tb_den)) / f64::from(tb_num);
+            if ticks.is_finite() && ticks >= 1.0 {
+                (ticks.min((WRAP_32 as f64) * 0.25)) as i128
+            } else {
+                900_000
+            }
+        } else {
+            900_000
+        };
+        Self {
+            tb_num,
+            tb_den,
+            max_jump_ticks: max_jump_ticks.max(1),
+            wrap_offset: 0,
+            active_modulus: None,
+            last_raw: None,
+            highest_unwrapped: None,
+            pending_rebase_last: None,
+            pending_rebase_count: 0,
+        }
+    }
+
+    pub(crate) fn observe_packet(&mut self, raw_pts: Option<i64>, raw_dts: Option<i64>) -> Option<i128> {
+        let raw = sanitize_pts(raw_pts).or_else(|| sanitize_pts(raw_dts))?;
+
+        let Some(prev_raw) = self.last_raw else {
+            let u = i128::from(raw);
+            self.last_raw = Some(raw);
+            self.highest_unwrapped = Some(u);
+            self.pending_rebase_last = None;
+            self.pending_rebase_count = 0;
+            return Some(u);
+        };
+
+        let raw_delta = i128::from(raw) - i128::from(prev_raw);
+
+        // 1. Forward 32-bit or 33-bit wraparound detection.
+        if prev_raw >= 0 && raw >= 0 && raw_delta < -self.max_jump_ticks {
+            let adj32 = raw_delta + WRAP_32;
+            let adj33 = raw_delta + WRAP_33;
+            let wrap_step = if self.active_modulus != Some(WRAP_33)
+                && i128::from(prev_raw) < WRAP_32
+                && i128::from(raw) < WRAP_32
+                && (0..=self.max_jump_ticks).contains(&adj32)
+            {
+                Some(WRAP_32)
+            } else if i128::from(prev_raw) < WRAP_33
+                && i128::from(raw) < WRAP_33
+                && (0..=self.max_jump_ticks).contains(&adj33)
+            {
+                Some(WRAP_33)
+            } else {
+                None
+            };
+
+            if let Some(modulus) = wrap_step {
+                self.active_modulus = Some(modulus);
+                self.wrap_offset = self.wrap_offset.saturating_add(modulus);
+                let u = i128::from(raw).saturating_add(self.wrap_offset);
+                self.last_raw = Some(raw);
+                self.highest_unwrapped = Some(self.highest_unwrapped.map_or(u, |h| h.max(u)));
+                self.pending_rebase_last = None;
+                self.pending_rebase_count = 0;
+                return Some(u);
+            }
+        }
+
+        // 2. Late/out-of-order packet arriving immediately after a wraparound boundary.
+        if let Some(modulus) = self.active_modulus
+            && self.wrap_offset >= modulus
+            && raw_delta > self.max_jump_ticks
+        {
+            let adj_back = raw_delta - modulus;
+            if adj_back.abs() <= self.max_jump_ticks {
+                let u = i128::from(raw).saturating_add(self.wrap_offset - modulus);
+                self.pending_rebase_last = None;
+                self.pending_rebase_count = 0;
+                return Some(u);
+            }
+        }
+
+        // 3. Normal progression or mild reordering / packet-loss jitter.
+        let candidate = i128::from(raw).saturating_add(self.wrap_offset);
+        let ref_high = self.highest_unwrapped.unwrap_or(candidate);
+        let delta_from_high = candidate - ref_high;
+        if delta_from_high >= -self.max_jump_ticks && delta_from_high <= self.max_jump_ticks {
+            self.last_raw = Some(raw);
+            self.highest_unwrapped = Some(ref_high.max(candidate));
+            self.pending_rebase_last = None;
+            self.pending_rebase_count = 0;
+            return Some(candidate);
+        }
+
+        // 4. Discontinuity: reject isolated corrupt spikes, rebase only on coherent new epoch.
+        let coherent_with_pending = self
+            .pending_rebase_last
+            .is_some_and(|p| (i128::from(raw) - i128::from(p)).abs() <= self.max_jump_ticks);
+        if coherent_with_pending {
+            self.pending_rebase_count = self.pending_rebase_count.saturating_add(1);
+            self.pending_rebase_last = Some(raw);
+        } else {
+            self.pending_rebase_count = 1;
+            self.pending_rebase_last = Some(raw);
+        }
+
+        if self.pending_rebase_count >= REBASE_COHERENT_PACKETS {
+            let u = i128::from(raw);
+            self.wrap_offset = 0;
+            self.active_modulus = None;
+            self.last_raw = Some(raw);
+            self.highest_unwrapped = Some(u);
+            self.pending_rebase_last = None;
+            self.pending_rebase_count = 0;
+            return Some(u);
+        }
+
+        None
+    }
+
+    pub(crate) fn unwrap_frame_pts(&self, raw_pts: Option<i64>) -> Option<i128> {
+        let raw = sanitize_pts(raw_pts)?;
+        let base = i128::from(raw).saturating_add(self.wrap_offset);
+        let Some(high) = self.highest_unwrapped else {
+            return Some(base);
+        };
+        if let Some(modulus) = self.active_modulus
+            && self.wrap_offset >= modulus
+        {
+            let prev_epoch = i128::from(raw).saturating_add(self.wrap_offset - modulus);
+            if (high - prev_epoch).abs() < (high - base).abs() {
+                return Some(prev_epoch);
+            }
+        }
+        Some(base)
+    }
+
+    pub(crate) fn backlog_us(&self, frame_pts: Option<i64>) -> Option<u64> {
+        if self.tb_num <= 0 || self.tb_den <= 0 {
+            return None;
+        }
+        let newest = self.highest_unwrapped?;
+        let frame_u = self.unwrap_frame_pts(frame_pts)?;
+        let delta = newest - frame_u;
+        if delta < 0 {
+            return None;
+        }
+        let seconds = (delta as f64) * f64::from(self.tb_num) / f64::from(self.tb_den);
+        if !seconds.is_finite() || !(0.0..=MAX_BACKLOG_SECS).contains(&seconds) {
+            return None;
+        }
+        Some((seconds * 1e6).round() as u64)
+    }
+
+    pub(crate) fn unwrapped_to_seconds(&self, unwrapped: i128) -> Option<f64> {
+        if self.tb_num <= 0 || self.tb_den <= 0 {
+            return None;
+        }
+        let secs = (unwrapped as f64) * f64::from(self.tb_num) / f64::from(self.tb_den);
+        secs.is_finite().then_some(secs)
+    }
+
+    pub(crate) fn highest_unwrapped(&self) -> Option<i128> {
+        self.highest_unwrapped
+    }
 }
 
 fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_companion_audio_url: Option<String>) {
@@ -2526,8 +3046,14 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
     let mut gate = FpsGate::new(0);
     let ui_tx = spawn_ui_encoder(on_frame);
     let shm_worker = ShmPreviewWorker::spawn();
+    let rtsp_interrupt = RtspInterrupt {
+        session_gen,
+        deadline_ms: AtomicU64::new(0),
+    };
     let session_started = Instant::now();
     let mut ever_received_frame = false;
+    let mut open_backoff = ExponentialBackoff::new(Duration::from_millis(100), Duration::from_millis(2000));
+    let mut reconnect_backoff = ExponentialBackoff::new(Duration::from_millis(100), Duration::from_millis(2000));
 
     'reconnect: while is_session_active(session_gen) {
         if !ever_received_frame && session_started.elapsed() >= Duration::from_secs(5) {
@@ -2547,8 +3073,11 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
                 set_sender_error("CONNECT_TIMEOUT", "RTSP 连接超时：5 秒内未收到视频帧");
                 break 'reconnect;
             }
-            match open_rtsp_stream(&url, &mut use_hw, lat) {
-                Ok(stream) => break stream,
+            match open_rtsp_stream(&url, &mut use_hw, lat, &rtsp_interrupt) {
+                Ok(stream) => {
+                    open_backoff.reset();
+                    break stream;
+                }
                 Err(error) => {
                     println!("sender: RTSP open failed; retrying: {error}");
                     set_sender_end_reason(format!("RTSP connect pending: {error}"));
@@ -2559,11 +3088,15 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
                         );
                         break 'reconnect;
                     }
-                    for _ in 0..5 {
-                        if !is_session_active(session_gen) {
-                            break 'reconnect;
-                        }
-                        thread::sleep(Duration::from_millis(80));
+                    let delay = open_backoff.next_delay();
+                    let wait = if !ever_received_frame {
+                        let remaining = Duration::from_secs(5).saturating_sub(session_started.elapsed());
+                        delay.min(remaining)
+                    } else {
+                        delay
+                    };
+                    if !sleep_interruptible(wait, || is_session_active(session_gen)) {
+                        break 'reconnect;
                     }
                 }
             }
@@ -2573,7 +3106,7 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
             explicit_companion_audio_url
                 .clone()
                 .or_else(|| derive_rtsp_companion_url(&url))
-                .map(CompanionAudioHandle::spawn)
+                .and_then(|audio_url| CompanionAudioHandle::spawn(session_gen, audio_url))
         } else {
             None
         };
@@ -2608,13 +3141,11 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
         let mut hw_checked = false;
         let mut hw_ns = 0u64;
         let mut hw_frames = 0u32;
-        // Highest timestamp handed to the decoder so far, in stream time units.
-        // The gap between it and a frame's own timestamp is how much video the
-        // pipeline is still holding — and because both numbers come from the
-        // phone's clock, reading it needs no clock sync between the two
-        // machines. Resets on every reconnect, which is what we want: the two
-        // ends of the gap must come from the same session.
-        let mut latest_pts: Option<i64> = None;
+        // Unwrapped monotonic timestamp tracker (handles 32/33-bit wraparound,
+        // negative deltas, AV_NOPTS_VALUE, spikes, and mid-stream resets).
+        let mut video_pts_tracker = PtsTracker::new(time_base.numerator(), time_base.denominator());
+        let mut audio_pts_tracker = audio_time_base
+            .map(|tb| PtsTracker::new(tb.numerator(), tb.denominator()));
 
         // Telemetry timers, reset per connection so a reconnect does not show
         // the previous session's numbers.
@@ -2639,8 +3170,13 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
                 set_sender_error("CONNECT_TIMEOUT", "RTSP 连接超时：未收到视频帧");
                 break 'reconnect;
             }
-            RTSP_IO_DEADLINE_MS.store(now_ms() + 3000, Ordering::Relaxed);
+            let read_deadline = now_ms().saturating_add(3000);
+            rtsp_interrupt
+                .deadline_ms
+                .store(read_deadline, Ordering::Relaxed);
+            RTSP_IO_DEADLINE_MS.store(read_deadline, Ordering::Relaxed);
             let read_res = packet.read(&mut ictx);
+            rtsp_interrupt.deadline_ms.store(0, Ordering::Relaxed);
             RTSP_IO_DEADLINE_MS.store(0, Ordering::Relaxed);
             if read_res.is_err() {
                 if !ever_received_frame && session_started.elapsed() >= Duration::from_secs(5) {
@@ -2650,6 +3186,7 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
                 break;
             }
             if !is_session_active(session_gen) {
+                unref_packet(&mut packet);
                 break 'reconnect;
             }
             if Some(packet.stream()) == audio_stream_index {
@@ -2668,7 +3205,7 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
                     }
                     if audio_player.is_none() {
                         let retry_ok = last_audio_open_fail
-                            .map_or(true, |at| at.elapsed() >= Duration::from_secs(2));
+                            .is_none_or(|at| at.elapsed() >= Duration::from_secs(2));
                         if retry_ok {
                             match crate::audio::AudioPlayer::open() {
                                 Ok(player) => {
@@ -2686,81 +3223,91 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
                         audio_decoder.as_mut(),
                         audio_player.as_mut(),
                         audio_time_base,
-                    ) {
-                        if adec.send_packet(&packet).is_ok() {
-                            let mut decoded_audio = ff::util::frame::Audio::empty();
-                            while adec.receive_frame(&mut decoded_audio).is_ok() {
-                                let in_fmt = decoded_audio.format();
-                                let in_rate = decoded_audio.rate();
-                                let in_layout = if decoded_audio.channel_layout().is_empty() {
-                                    ff::ChannelLayout::default(decoded_audio.channels() as i32)
-                                } else {
-                                    decoded_audio.channel_layout()
-                                };
-                                let spec = (in_fmt, in_layout, in_rate);
+                    ) && adec.send_packet(&packet).is_ok()
+                    {
+                        let mut decoded_audio = ff::util::frame::Audio::empty();
+                        while adec.receive_frame(&mut decoded_audio).is_ok() {
+                            let in_fmt = decoded_audio.format();
+                            let in_rate = decoded_audio.rate();
+                            if in_rate == 0 || decoded_audio.channels() == 0 {
+                                continue;
+                            }
+                            let in_layout = if decoded_audio.channel_layout().is_empty() {
+                                ff::ChannelLayout::default(decoded_audio.channels() as i32)
+                            } else {
+                                decoded_audio.channel_layout()
+                            };
+                            let spec = (in_fmt, in_layout, in_rate);
 
-                                if swr_ctx.is_none() || swr_in_spec != Some(spec) {
-                                    let out_layout =
-                                        ff::ChannelLayout::default(player.channels() as i32);
-                                    match ff::software::resampling::Context::get(
-                                        in_fmt,
-                                        in_layout,
-                                        in_rate,
-                                        ff::format::Sample::F32(
-                                            ff::format::sample::Type::Packed,
-                                        ),
-                                        out_layout,
-                                        player.sample_rate(),
-                                    ) {
-                                        Ok(ctx) => {
-                                            swr_ctx = Some(ctx);
-                                            swr_in_spec = Some(spec);
-                                        }
-                                        Err(err) => {
-                                            eprintln!(
-                                                "sender: failed to build resampler: {err}"
-                                            );
-                                            continue;
-                                        }
+                            if swr_ctx.is_none() || swr_in_spec != Some(spec) {
+                                let out_layout =
+                                    ff::ChannelLayout::default(player.channels() as i32);
+                                match ff::software::resampling::Context::get(
+                                    in_fmt,
+                                    in_layout,
+                                    in_rate,
+                                    ff::format::Sample::F32(
+                                        ff::format::sample::Type::Packed,
+                                    ),
+                                    out_layout,
+                                    player.sample_rate(),
+                                ) {
+                                    Ok(ctx) => {
+                                        swr_ctx = Some(ctx);
+                                        swr_in_spec = Some(spec);
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "sender: failed to build resampler: {err}"
+                                        );
+                                        continue;
                                     }
                                 }
+                            }
 
-                                let mut resampled = ff::util::frame::Audio::empty();
-                                if swr_ctx
-                                    .as_mut()
-                                    .unwrap()
-                                    .run(&decoded_audio, &mut resampled)
-                                    .is_ok()
-                                {
-                                    let sample_count = resampled.samples() * player.channels();
-                                    let byte_len = sample_count * std::mem::size_of::<f32>();
-                                    let raw = resampled.data(0);
-                                    if raw.len() >= byte_len {
-                                        pcm_scratch.clear();
-                                        pcm_scratch.reserve(sample_count);
-                                        for chunk in raw[..byte_len].chunks_exact(4) {
-                                            pcm_scratch.push(f32::from_ne_bytes([
-                                                chunk[0], chunk[1], chunk[2], chunk[3],
-                                            ]));
-                                        }
-                                        // Where video is at this instant: the last
-                                        // video frame's timestamp plus however long
-                                        // ago it was decoded.
-                                        let av_delta_ms = match (
-                                            pts_to_seconds(
-                                                decoded_audio.pts().or_else(|| packet.pts()),
-                                                a_tb,
-                                            ),
-                                            latest_video_pts,
-                                        ) {
-                                            (Some(a_sec), Some((v_sec, v_at))) => {
-                                                let est_v = v_sec + v_at.elapsed().as_secs_f64();
-                                                Some(((a_sec - est_v) * 1000.0) as f32)
-                                            }
-                                            _ => None,
-                                        };
-                                        player.push_samples(&pcm_scratch, av_delta_ms);
+                            let mut resampled = ff::util::frame::Audio::empty();
+                            let Some(swr) = swr_ctx.as_mut() else {
+                                continue;
+                            };
+                            if swr.run(&decoded_audio, &mut resampled).is_ok() {
+                                let Some(sample_count) =
+                                    resampled.samples().checked_mul(player.channels())
+                                else {
+                                    continue;
+                                };
+                                let Some(byte_len) =
+                                    sample_count.checked_mul(std::mem::size_of::<f32>())
+                                else {
+                                    continue;
+                                };
+                                let raw = resampled.data(0);
+                                if raw.len() >= byte_len {
+                                    pcm_scratch.clear();
+                                    pcm_scratch.reserve(sample_count);
+                                    for chunk in raw[..byte_len].as_chunks::<4>().0 {
+                                        pcm_scratch.push(f32::from_ne_bytes(*chunk));
                                     }
+                                    // Where video is at this instant: the last
+                                    // video frame's timestamp plus however long
+                                    // ago it was decoded.
+                                    let audio_sec = if let Some(tracker) =
+                                        audio_pts_tracker.as_mut()
+                                    {
+                                        tracker
+                                            .observe_packet(
+                                                decoded_audio.pts().or_else(|| packet.pts()),
+                                                packet.dts(),
+                                            )
+                                            .and_then(|u| tracker.unwrapped_to_seconds(u))
+                                    } else {
+                                        pts_to_seconds(
+                                            decoded_audio.pts().or_else(|| packet.pts()),
+                                            a_tb,
+                                        )
+                                    };
+                                    let av_delta_ms =
+                                        compute_av_delta_ms(audio_sec, latest_video_pts);
+                                    player.push_samples(&pcm_scratch, av_delta_ms);
                                 }
                             }
                         }
@@ -2774,9 +3321,7 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
                 continue;
             }
             CLIENT_BYTES_RECEIVED.fetch_add(packet.size() as u64, Ordering::Relaxed);
-            if let Some(pts) = packet.pts() {
-                latest_pts = Some(latest_pts.map_or(pts, |previous| previous.max(pts)));
-            }
+            let _ = video_pts_tracker.observe_packet(packet.pts(), packet.dts());
 
             let send_result = decoder.send_packet(&packet);
             // The decoder keeps its own reference, so ours can go right away.
@@ -2866,21 +3411,30 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
                 if need_cam {
                     if source_frame.format() == ff::format::Pixel::NV12 {
                         // Zero-copy NV12 path: skip swscale BGR24 conversion completely!
-                        let y_stride = source_frame.stride(0) as u32;
-                        let uv_stride = source_frame.stride(1) as u32;
-                        let y_bytes = (y_stride as usize) * (height as usize);
-                        let uv_bytes = (uv_stride as usize) * ((height as usize) / 2);
-                        let y_plane = source_frame.data(0);
-                        let uv_plane = source_frame.data(1);
-                        if y_plane.len() >= y_bytes && uv_plane.len() >= uv_bytes {
-                            push_frame(IncomingFrame::Nv12 {
-                                y: y_plane[..y_bytes].to_vec(),
-                                uv: uv_plane[..uv_bytes].to_vec(),
-                                y_stride,
-                                uv_stride,
-                                width,
-                                height,
-                            });
+                        let y_stride_usize = source_frame.stride(0);
+                        let uv_stride_usize = source_frame.stride(1);
+                        if let (Ok(y_stride), Ok(uv_stride), Some(y_bytes), Some(uv_bytes)) = (
+                            u32::try_from(y_stride_usize),
+                            u32::try_from(uv_stride_usize),
+                            y_stride_usize.checked_mul(height as usize),
+                            uv_stride_usize.checked_mul((height as usize) / 2),
+                        ) {
+                            let y_plane = source_frame.data(0);
+                            let uv_plane = source_frame.data(1);
+                            if y_stride > 0
+                                && uv_stride > 0
+                                && y_plane.len() >= y_bytes
+                                && uv_plane.len() >= uv_bytes
+                            {
+                                push_frame(IncomingFrame::Nv12 {
+                                    y: y_plane[..y_bytes].to_vec(),
+                                    uv: uv_plane[..uv_bytes].to_vec(),
+                                    y_stride,
+                                    uv_stride,
+                                    width,
+                                    height,
+                                });
+                            }
                         }
                     } else {
                         match SwsSlot::ensure(
@@ -2894,21 +3448,30 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
                         ) {
                             Ok(sws) => {
                                 if sws.run(source_frame, &mut bgr_frame).is_ok() {
-                                    let y_stride = bgr_frame.stride(0) as u32;
-                                    let uv_stride = bgr_frame.stride(1) as u32;
-                                    let y_bytes = (y_stride as usize) * (height as usize);
-                                    let uv_bytes = (uv_stride as usize) * ((height as usize) / 2);
-                                    let y_plane = bgr_frame.data(0);
-                                    let uv_plane = bgr_frame.data(1);
-                                    if y_plane.len() >= y_bytes && uv_plane.len() >= uv_bytes {
-                                        push_frame(IncomingFrame::Nv12 {
-                                            y: y_plane[..y_bytes].to_vec(),
-                                            uv: uv_plane[..uv_bytes].to_vec(),
-                                            y_stride,
-                                            uv_stride,
-                                            width,
-                                            height,
-                                        });
+                                    let y_stride_usize = bgr_frame.stride(0);
+                                    let uv_stride_usize = bgr_frame.stride(1);
+                                    if let (Ok(y_stride), Ok(uv_stride), Some(y_bytes), Some(uv_bytes)) = (
+                                        u32::try_from(y_stride_usize),
+                                        u32::try_from(uv_stride_usize),
+                                        y_stride_usize.checked_mul(height as usize),
+                                        uv_stride_usize.checked_mul((height as usize) / 2),
+                                    ) {
+                                        let y_plane = bgr_frame.data(0);
+                                        let uv_plane = bgr_frame.data(1);
+                                        if y_stride > 0
+                                            && uv_stride > 0
+                                            && y_plane.len() >= y_bytes
+                                            && uv_plane.len() >= uv_bytes
+                                        {
+                                            push_frame(IncomingFrame::Nv12 {
+                                                y: y_plane[..y_bytes].to_vec(),
+                                                uv: uv_plane[..uv_bytes].to_vec(),
+                                                y_stride,
+                                                uv_stride,
+                                                width,
+                                                height,
+                                            });
+                                        }
                                     }
                                 } else {
                                     sws_full = None;
@@ -2921,34 +3484,43 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
 
                 if PREVIEW_ENABLED.load(Ordering::Relaxed) {
                     // Non-blocking zero-copy refcount handoff to async SHM preview worker.
-                    shm_worker.submit(source_frame);
+                    if let Some(worker) = shm_worker.as_ref() {
+                        worker.submit(source_frame);
+                    }
 
                     // Fallback HTTP MJPEG path: zero CPU cost when no HTTP subscriber is attached.
-                    if preview_shm::has_mjpeg_subscribers() && preview_can_accept() {
+                    if preview_shm::has_mjpeg_subscribers()
+                        && preview_can_accept()
+                        && let Some(tx) = ui_tx.as_ref()
+                    {
                         let (preview_w, preview_h) = preview_dimensions(width, height);
-                        match SwsSlot::ensure(
-                            &mut sws_preview,
-                            source_frame.format(),
-                            width,
-                            height,
-                            ff::format::Pixel::RGB24,
-                            preview_w,
-                            preview_h,
-                        ) {
-                            Ok(sws) => {
-                                if sws.run(source_frame, &mut rgb_frame).is_ok() {
-                                    let _ = ui_tx.try_send(UiFrame {
-                                        rgb_data: rgb_frame.data(0).to_vec(),
-                                        width: preview_w,
-                                        height: preview_h,
-                                        stride: rgb_frame.stride(0) as u32,
-                                    });
-                                } else {
-                                    sws_preview = None;
+                        if preview_w > 0 && preview_h > 0 {
+                            match SwsSlot::ensure(
+                                &mut sws_preview,
+                                source_frame.format(),
+                                width,
+                                height,
+                                ff::format::Pixel::RGB24,
+                                preview_w,
+                                preview_h,
+                            ) {
+                                Ok(sws) => {
+                                    if sws.run(source_frame, &mut rgb_frame).is_ok() {
+                                        if let Ok(stride) = u32::try_from(rgb_frame.stride(0)) {
+                                            let _ = tx.try_send(UiFrame {
+                                                rgb_data: rgb_frame.data(0).to_vec(),
+                                                width: preview_w,
+                                                height: preview_h,
+                                                stride,
+                                            });
+                                        }
+                                    } else {
+                                        sws_preview = None;
+                                    }
                                 }
-                            }
-                            Err(err) => {
-                                println!("sender: failed to build preview sws context: {err}")
+                                Err(err) => {
+                                    println!("sender: failed to build preview sws context: {err}")
+                                }
                             }
                         }
                     }
@@ -2961,31 +3533,26 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
 
                 // Latency = how stale the frame already was when the decoder
                 // produced it + what this machine adds before it can be shown.
-                let backlog_us = match (decoded_frame.pts(), latest_pts) {
-                    (Some(frame_pts), Some(newest)) if newest >= frame_pts => {
-                        let units = (newest - frame_pts) as f64;
-                        let seconds = units * f64::from(time_base.numerator())
-                            / f64::from(time_base.denominator().max(1));
-                        // Anything past five seconds is a timestamp reset or a
-                        // corrupt packet, not a real delay.
-                        (seconds <= 5.0).then(|| (seconds * 1e6) as u64)
-                    }
-                    _ => None,
-                };
-                if let Some(backlog_us) = backlog_us {
-                    LATENCY_US.fetch_add(backlog_us + (decode_ns + process_ns) / 1000, Ordering::Relaxed);
+                if let Some(backlog_us) = video_pts_tracker.backlog_us(decoded_frame.pts()) {
+                    let local_us = decode_ns.saturating_add(process_ns) / 1000;
+                    LATENCY_US.fetch_add(backlog_us.saturating_add(local_us), Ordering::Relaxed);
                     LATENCY_FRAMES.fetch_add(1, Ordering::Relaxed);
                     ema_store(&LAT_BUFFER_MS_BITS, backlog_us as f32 / 1000.0);
                 }
 
                 // --- telemetry for the latency overlay ----------------------
-                if let Some(secs) = pts_to_seconds(decoded_frame.pts(), time_base) {
+                let video_secs = video_pts_tracker
+                    .unwrap_frame_pts(decoded_frame.pts())
+                    .and_then(|u| video_pts_tracker.unwrapped_to_seconds(u))
+                    .or_else(|| pts_to_seconds(decoded_frame.pts(), time_base));
+                if let Some(secs) = video_secs {
                     latest_video_pts = Some((secs, Instant::now()));
                     update_latest_video_pts(secs);
                 }
                 if !first_frame_seen {
                     first_frame_seen = true;
                     ever_received_frame = true;
+                    reconnect_backoff.reset();
                     if is_session_active(session_gen) {
                         SENDER_STATE.store(STATE_STREAMING, Ordering::Release);
                         set_sender_end_reason("streaming");
@@ -3027,11 +3594,11 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
                 // even when a frame is expensive.
                 if use_hw
                     && !hw_checked
-                    && (width * height) <= 1920 * 1088
+                    && u64::from(width).saturating_mul(u64::from(height)) <= 1920 * 1088
                     && DECODER_PREF.load(Ordering::Relaxed) == DECODER_PREF_AUTO
                 {
-                    hw_ns += decode_ns + process_ns;
-                    hw_frames += 1;
+                    hw_ns = hw_ns.saturating_add(decode_ns.saturating_add(process_ns));
+                    hw_frames = hw_frames.saturating_add(1);
                     if hw_frames >= HW_PROBE_FRAMES {
                         hw_checked = true;
                         let avg_ms = hw_ns as f32 / hw_frames as f32 / 1e6;
@@ -3052,11 +3619,8 @@ fn run_rtsp(session_gen: u64, on_frame: PreviewSink, url: String, explicit_compa
         }
         if is_session_active(session_gen) {
             set_sender_end_reason("RTSP stream ended; reconnecting");
-            for _ in 0..3 {
-                if !is_session_active(session_gen) {
-                    break 'reconnect;
-                }
-                thread::sleep(Duration::from_millis(80));
+            if !sleep_interruptible(reconnect_backoff.next_delay(), || is_session_active(session_gen)) {
+                break 'reconnect;
             }
         }
     }
