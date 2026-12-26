@@ -1217,6 +1217,12 @@ class AwcController extends ChangeNotifier {
       timeout: const Duration(seconds: 15),
     );
     if (_inactive || gen != _wifiScanGen) return;
+    if (res == null || res['ok'] == false) {
+      statusBanner = (res?['error'] as String?) ?? '局域网扫描失败，请检查网络连接';
+    } else if (statusBanner != null &&
+        (statusBanner!.contains('扫描失败') || statusBanner!.contains('mDNS'))) {
+      statusBanner = null;
+    }
     final list = res?['devices'];
     if (list is List) {
       wifiDevices = list

@@ -182,6 +182,10 @@ pub async fn scan_mdns() -> Result<Vec<AwaDevice>, String> {
         .map_err(|e| format!("mDNS worker failed: {e}"))?
 }
 
+fn is_usable_ipv4(ip: &Ipv4Addr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local()
+}
+
 fn default_route_ipv4() -> Result<Ipv4Addr, String> {
     let interface = Interface::default()
         .map_err(|e| format!("Could not find the default network adapter: {e}"))?;
@@ -189,23 +193,65 @@ fn default_route_ipv4() -> Result<Ipv4Addr, String> {
         .ipv4
         .iter()
         .map(|network| network.addr)
-        .find(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local())
+        .find(is_usable_ipv4)
         .ok_or_else(|| "The default network adapter has no active IPv4 address".to_owned())
 }
 
-pub(crate) fn subnet_hosts(local_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
-    let octets = local_ip.octets();
-    let hotspot = Ipv4Addr::new(192, 168, 43, 1);
-    let mut hosts = Vec::with_capacity(254);
-    for host in 1..=254 {
-        let ip = Ipv4Addr::new(octets[0], octets[1], octets[2], host);
-        if ip != local_ip && ip != hotspot {
-            hosts.push(ip);
+fn active_ipv4_addresses() -> Result<Vec<Ipv4Addr>, String> {
+    let mut ips = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Ok(ip) = default_route_ipv4()
+        && seen.insert(ip)
+    {
+        ips.push(ip);
+    }
+
+    for iface in default_net::get_interfaces() {
+        if iface.is_loopback() || !iface.is_up() {
+            continue;
+        }
+        for net in iface.ipv4 {
+            if is_usable_ipv4(&net.addr) && seen.insert(net.addr) {
+                ips.push(net.addr);
+            }
         }
     }
-    if local_ip != hotspot {
-        hosts.insert(0, hotspot);
+
+    if ips.is_empty() {
+        return Err("No active IPv4 network adapter found".to_owned());
     }
+    Ok(ips)
+}
+
+pub(crate) fn subnet_hosts(local_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
+    subnet_hosts_for_ips(&[local_ip])
+}
+
+pub(crate) fn subnet_hosts_for_ips(local_ips: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    let hotspot = Ipv4Addr::new(192, 168, 43, 1);
+    let local_set: HashSet<Ipv4Addr> = local_ips.iter().copied().collect();
+    let mut seen_subnets = HashSet::new();
+    let mut hosts = Vec::with_capacity(254 * local_ips.len().max(1));
+
+    if !local_set.contains(&hotspot) {
+        hosts.push(hotspot);
+    }
+
+    for &local_ip in local_ips {
+        let octets = local_ip.octets();
+        let prefix = (octets[0], octets[1], octets[2]);
+        if !seen_subnets.insert(prefix) {
+            continue;
+        }
+        for host in 1..=254 {
+            let ip = Ipv4Addr::new(prefix.0, prefix.1, prefix.2, host);
+            if ip != hotspot && !local_set.contains(&ip) {
+                hosts.push(ip);
+            }
+        }
+    }
+
     hosts
 }
 
@@ -270,21 +316,21 @@ async fn scan_subnet_inner(
     generation: u64,
     _request_id: u64,
 ) -> Result<Vec<AwaDevice>, String> {
-    let local_ip = default_route_ipv4()?;
+    let local_ips = active_ipv4_addresses()?;
     let client = reqwest::Client::builder()
         .timeout(HTTP_PROBE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .map_err(|e| format!("Could not create HTTP discovery client: {e}"))?;
-    let mut hosts = subnet_hosts(local_ip).into_iter();
+    let mut hosts = subnet_hosts_for_ips(&local_ips).into_iter();
     let mut devices = Vec::new();
     let mut seen = HashSet::new();
 
     // Probe the common Android hotspot address before the subnet sweep.
     if !is_cancelled(generation)
-        && let Some(hotspot) = hosts.next()
-        && let Some(device) = probe_host(&client, hotspot).await
+        && let Some(first) = hosts.next()
+        && let Some(device) = probe_host(&client, first).await
     {
         let _ = add_device(&mut devices, &mut seen, device);
     }
@@ -323,19 +369,35 @@ pub async fn discover_devices(request_id: u64) -> Result<Vec<AwaDevice>, String>
     })
     .await;
 
-    let (mut devices, _mdns_error) = match mdns {
+    let (mut devices, mdns_error) = match mdns {
         Ok(Ok(devices)) => (devices, None),
         Ok(Err(error)) => (Vec::new(), Some(error)),
         Err(error) => (Vec::new(), Some(format!("mDNS worker failed: {error}"))),
     };
     let mut seen: HashSet<String> = devices.iter().map(|d| d.ip.clone()).collect();
+    let mut subnet_error = None;
 
-    if devices.is_empty()
-        && !is_cancelled(generation)
-        && let Ok(found) = scan_subnet_inner(generation, request_id).await
-    {
-        for device in found {
-            add_device(&mut devices, &mut seen, device);
+    if devices.is_empty() && !is_cancelled(generation) {
+        match scan_subnet_inner(generation, request_id).await {
+            Ok(found) => {
+                for device in found {
+                    add_device(&mut devices, &mut seen, device);
+                }
+            }
+            Err(error) => subnet_error = Some(error),
+        }
+    }
+
+    if devices.is_empty() && !is_cancelled(generation) {
+        let mut errors = Vec::new();
+        if let Some(e) = mdns_error {
+            errors.push(e);
+        }
+        if let Some(e) = subnet_error {
+            errors.push(e);
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
         }
     }
 
@@ -359,6 +421,23 @@ mod tests {
         assert_eq!(hosts_on_lan.first().copied(), Some(hotspot));
         assert!(!hosts_on_lan.contains(&lan_ip));
         assert_eq!(hosts_on_lan.len(), 254);
+    }
+
+    #[test]
+    fn subnet_hosts_for_ips_deduplicates_subnets_and_skips_locals() {
+        let hosts = subnet_hosts_for_ips(&[
+            Ipv4Addr::new(192, 168, 31, 53),
+            Ipv4Addr::new(192, 168, 31, 113),
+            Ipv4Addr::new(192, 168, 1, 20),
+        ]);
+        assert_eq!(hosts[0], Ipv4Addr::new(192, 168, 43, 1));
+        assert!(!hosts.contains(&Ipv4Addr::new(192, 168, 31, 53)));
+        assert!(!hosts.contains(&Ipv4Addr::new(192, 168, 31, 113)));
+        assert!(!hosts.contains(&Ipv4Addr::new(192, 168, 1, 20)));
+        assert!(hosts.contains(&Ipv4Addr::new(192, 168, 31, 1)));
+        assert!(hosts.contains(&Ipv4Addr::new(192, 168, 1, 1)));
+        let unique: HashSet<Ipv4Addr> = hosts.iter().copied().collect();
+        assert_eq!(unique.len(), hosts.len());
     }
 
     #[test]
