@@ -694,10 +694,11 @@ impl Nv12WorkerPool {
         });
 
         let mut spawned = 0usize;
-        for worker_idx in 0..worker_count {
+        for _ in 0..worker_count {
+            let slot_idx = spawned;
             let s = std::sync::Arc::clone(&shared);
             let res = std::thread::Builder::new()
-                .name(format!("awacast-nv12-{worker_idx}"))
+                .name(format!("awacast-nv12-{slot_idx}"))
                 .spawn(move || {
                     let mut seen_gen = 0u64;
                     loop {
@@ -707,7 +708,7 @@ impl Nv12WorkerPool {
                                 g = s.work_cv.wait(g).unwrap_or_else(|e| e.into_inner());
                             }
                             seen_gen = g.generation;
-                            (g.tasks[worker_idx], g.remaining)
+                            (g.tasks[slot_idx], g.remaining)
                         };
 
                         if let (Some(t), false) = (task, rem_ptr.is_null()) {
@@ -738,6 +739,9 @@ impl Nv12WorkerPool {
                 });
             if res.is_ok() {
                 spawned += 1;
+            } else {
+                // Keep live worker indices strictly dense in `0..spawned`.
+                break;
             }
         }
 
@@ -917,7 +921,7 @@ pub fn convert_nv12_to_rgba_parallel(
         return false;
     };
     let Some(min_uv) = uv_stride
-        .checked_mul(height / 2 - 1)
+        .checked_mul((height - 1) >> 1)
         .and_then(|n| n.checked_add(width & !1))
     else {
         return false;
@@ -1168,6 +1172,53 @@ mod tests {
         assert!(convert_nv12_to_rgba_parallel(&y_blk, 4, &uv, 4, 4, 2, &mut rgba));
         for px in rgba.as_chunks::<4>().0 {
             assert_eq!(px, &[0, 0, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn nv12_to_rgba_odd_height_validates_uv_plane_and_converts() {
+        // Under-sized UV plane for odd height=3 (only 1 UV row instead of 2) must
+        // return false rather than panicking out-of-bounds on row y=2 (y>>1 == 1).
+        let y3 = vec![120u8; 4 * 3];
+        let uv_short = vec![128u8; 4];
+        let mut rgba3 = vec![0u8; 4 * 3 * 4];
+        assert!(!convert_nv12_to_rgba_parallel(
+            &y3, 4, &uv_short, 4, 4, 3, &mut rgba3
+        ));
+
+        // Properly sized UV planes for odd heights (both inline and padded strides)
+        // must succeed and match the legacy reference bit-for-bit.
+        for &(w, h, y_pad, uv_pad) in &[(4usize, 3usize, 0usize, 0usize), (64, 37, 8, 4)] {
+            let y_stride = w + y_pad;
+            let uv_stride = w + uv_pad;
+            let uv_rows = ((h - 1) >> 1) + 1;
+            let y: Vec<u8> = (0..y_stride * h)
+                .map(|i| (16 + (i * 19) % 220) as u8)
+                .collect();
+            let uv: Vec<u8> = (0..uv_stride * uv_rows)
+                .map(|i| (16 + (i * 23) % 224) as u8)
+                .collect();
+            let mut out_legacy = vec![0u8; w * h * 4];
+            let mut out_opt = vec![0u8; w * h * 4];
+            assert!(legacy_convert_nv12_to_rgba_parallel(
+                &y,
+                y_stride,
+                &uv,
+                uv_stride,
+                w,
+                h,
+                &mut out_legacy
+            ));
+            assert!(convert_nv12_to_rgba_parallel(
+                &y,
+                y_stride,
+                &uv,
+                uv_stride,
+                w,
+                h,
+                &mut out_opt
+            ));
+            assert_eq!(out_opt, out_legacy, "odd-height mismatch for {w}x{h}");
         }
     }
 

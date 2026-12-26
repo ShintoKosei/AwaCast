@@ -1274,6 +1274,10 @@ pub fn init_cam(
     }
 
     CAM_WANTED.store(true, Ordering::Release);
+    // Set CAM_RUNNING *before* spawning under `CAM_LIFECYCLE` so a rapid
+    // `init_cam(false)` can never race ahead of the worker thread and get
+    // overwritten back to `true` (which would deadlock `handle.join()`).
+    CAM_RUNNING.store(true, Ordering::Release);
     *lock_unpoison(&ACTIVE_CAM_CONFIG) = Some(new_cfg);
     *lock_unpoison(&CAM_CREATE_ERROR) = None;
 
@@ -1294,6 +1298,7 @@ pub fn init_cam(
 }
 
 fn ensure_writer_dimensions(
+    queue_name: &str,
     writer: &mut Option<VideoQueueWriter>,
     target_w: u32,
     target_h: u32,
@@ -1306,7 +1311,7 @@ fn ensure_writer_dimensions(
         .unwrap_or(true);
     if need_recreate {
         *writer = None;
-        let nw = VideoQueueWriter::create(target_w, target_h, interval_100ns)?;
+        let nw = VideoQueueWriter::create_named(queue_name, target_w, target_h, interval_100ns)?;
         *last_hb = nw.heartbeat();
         *writer = Some(nw);
     }
@@ -1314,8 +1319,17 @@ fn ensure_writer_dimensions(
 }
 
 fn run_vcam_worker(init_w: u32, init_h: u32, interval_100ns: u64) {
+    run_vcam_worker_with_queue(VIDEO_QUEUE_NAME, init_w, init_h, interval_100ns);
+}
+
+fn run_vcam_worker_with_queue(queue_name: &str, init_w: u32, init_h: u32, interval_100ns: u64) {
+    if !CAM_RUNNING.load(Ordering::Acquire) || !CAM_WANTED.load(Ordering::Acquire) {
+        CAM_RUNNING.store(false, Ordering::Release);
+        return;
+    }
+
     let mut writer: Option<VideoQueueWriter> =
-        match VideoQueueWriter::create(init_w, init_h, interval_100ns) {
+        match VideoQueueWriter::create_named(queue_name, init_w, init_h, interval_100ns) {
             Ok(w) => Some(w),
             Err(e) => {
                 *lock_unpoison(&CAM_CREATE_ERROR) = Some(e);
@@ -1327,9 +1341,15 @@ fn run_vcam_worker(init_w: u32, init_h: u32, interval_100ns: u64) {
         w_mut.write_standby();
     }
 
+    if !CAM_RUNNING.load(Ordering::Acquire) || !CAM_WANTED.load(Ordering::Acquire) {
+        CAM_RUNNING.store(false, Ordering::Release);
+        drop(writer);
+        return;
+    }
+
     let mode = BACKEND_MODE.load(Ordering::Acquire);
-    let want_mf =
-        mode == BACKEND_MODE_MF || (mode == BACKEND_MODE_AUTO && is_windows_11_or_greater());
+    let want_mf = queue_name == VIDEO_QUEUE_NAME
+        && (mode == BACKEND_MODE_MF || (mode == BACKEND_MODE_AUTO && is_windows_11_or_greater()));
     let mut mf_lib: Option<MfVcamLib> = None;
     if want_mf {
         if let Some(mut lib) = MfVcamLib::load() {
@@ -1357,16 +1377,18 @@ fn run_vcam_worker(init_w: u32, init_h: u32, interval_100ns: u64) {
         ACTIVE_BACKEND_IS_MF.store(false, Ordering::Release);
     }
 
-    CAM_RUNNING.store(true, Ordering::Release);
     let mut last_hb = writer.as_ref().map_or(0, VideoQueueWriter::heartbeat);
     let mut last_hb_change = Instant::now() - CONSUMER_HOLD;
     let mut last_real_frame = Instant::now() - REAL_FRAME_STALE_AFTER;
     let mut jpeg_rgb_scratch: Vec<u8> = Vec::new();
 
-    while CAM_RUNNING.load(Ordering::Acquire) {
+    while CAM_RUNNING.load(Ordering::Acquire) && CAM_WANTED.load(Ordering::Acquire) {
         let item = {
             let mut slot = lock_unpoison(&LATEST_FRAME);
             if slot.is_none() {
+                if !CAM_RUNNING.load(Ordering::Acquire) || !CAM_WANTED.load(Ordering::Acquire) {
+                    break;
+                }
                 if VC_CONDVAR_WAKEUP.load(Ordering::Acquire) {
                     let (g, _) = FRAME_READY_CV
                         .wait_timeout(slot, Duration::from_millis(33))
@@ -1407,9 +1429,14 @@ fn run_vcam_worker(init_w: u32, init_h: u32, interval_100ns: u64) {
                     let aw = align4(width);
                     let ah = align4(height);
                     if aw >= 16 && ah >= 16 {
-                        if let Err(e) =
-                            ensure_writer_dimensions(&mut writer, aw, ah, interval_100ns, &mut last_hb)
-                        {
+                        if let Err(e) = ensure_writer_dimensions(
+                            queue_name,
+                            &mut writer,
+                            aw,
+                            ah,
+                            interval_100ns,
+                            &mut last_hb,
+                        ) {
                             *lock_unpoison(&CAM_CREATE_ERROR) = Some(e);
                             FRAME_BUFFER_POOL.recycle(y);
                             FRAME_BUFFER_POOL.recycle(uv);
@@ -1433,9 +1460,14 @@ fn run_vcam_worker(init_w: u32, init_h: u32, interval_100ns: u64) {
                     if let Some((w, h, src_stride)) =
                         decode_jpeg_into_scratch(&jpeg, &mut jpeg_rgb_scratch)
                     {
-                        if let Err(e) =
-                            ensure_writer_dimensions(&mut writer, w, h, interval_100ns, &mut last_hb)
-                        {
+                        if let Err(e) = ensure_writer_dimensions(
+                            queue_name,
+                            &mut writer,
+                            w,
+                            h,
+                            interval_100ns,
+                            &mut last_hb,
+                        ) {
                             *lock_unpoison(&CAM_CREATE_ERROR) = Some(e);
                             FRAME_BUFFER_POOL.recycle(jpeg);
                             break;
@@ -1467,9 +1499,14 @@ fn run_vcam_worker(init_w: u32, init_h: u32, interval_100ns: u64) {
                     let ah = align4(height);
                     let min_bgr = (aw as usize).saturating_mul(ah as usize).saturating_mul(3);
                     if aw >= 16 && ah >= 16 && data.len() >= min_bgr {
-                        if let Err(e) =
-                            ensure_writer_dimensions(&mut writer, aw, ah, interval_100ns, &mut last_hb)
-                        {
+                        if let Err(e) = ensure_writer_dimensions(
+                            queue_name,
+                            &mut writer,
+                            aw,
+                            ah,
+                            interval_100ns,
+                            &mut last_hb,
+                        ) {
                             *lock_unpoison(&CAM_CREATE_ERROR) = Some(e);
                             FRAME_BUFFER_POOL.recycle(data);
                             break;
@@ -1723,6 +1760,35 @@ mod tests {
         assert_eq!(y1.capacity(), y_cap);
         pool.recycle(y1);
         pool.clear();
+    }
+
+    #[test]
+    fn vcam_worker_stop_before_start_never_deadlocks() {
+        let _serial = lock_unpoison(&LATEST_FRAME_TEST_LOCK);
+        let queue_name = unique_test_queue_name();
+
+        // Simulate `init_cam(true)` immediately followed by `init_cam(false)`
+        // before the spawned worker thread has even started executing.
+        CAM_WANTED.store(false, Ordering::Release);
+        CAM_RUNNING.store(false, Ordering::Release);
+        let qname_clone = queue_name.clone();
+        let started = Instant::now();
+        let h = thread::spawn(move || run_vcam_worker_with_queue(&qname_clone, 64, 36, 333_333));
+        h.join().expect("worker must exit without deadlocking");
+        assert!(!CAM_RUNNING.load(Ordering::Acquire));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Also test normal start followed immediately by stop while running.
+        CAM_WANTED.store(true, Ordering::Release);
+        CAM_RUNNING.store(true, Ordering::Release);
+        let qname_clone2 = queue_name;
+        let h2 = thread::spawn(move || run_vcam_worker_with_queue(&qname_clone2, 64, 36, 333_333));
+        thread::sleep(Duration::from_millis(10));
+        CAM_WANTED.store(false, Ordering::Release);
+        CAM_RUNNING.store(false, Ordering::Release);
+        FRAME_READY_CV.notify_all();
+        h2.join().expect("worker must stop cleanly on cancellation");
+        assert!(!CAM_RUNNING.load(Ordering::Acquire));
     }
 
     #[test]
